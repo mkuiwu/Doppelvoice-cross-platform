@@ -1,0 +1,63 @@
+[project]
+name = "doppelvoice"
+version = "0.4.0"
+description = "Push-to-talk Doubao speech translation and local microphone passthrough for Windows and macOS."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["speech-translation", "voice-cloning", "doubao", "seed-liveinterpret", "real-time", "speech-to-speech"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows :: Windows 10",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Capture/Recording",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+dependencies = [
+    "websockets>=14,<17",
+    "sounddevice>=0.4.6,<1",
+    "soundfile>=0.12,<1",
+    "numpy>=2.0,<3",
+    "python-dotenv>=1.0,<2",
+    "loguru>=0.7,<1",
+    "soxr>=1.0,<2 ; platform_system != 'Emscripten'",
+    "protobuf>=6.31.1,<7",
+    "PySide6>=6.6,<7 ; sys_platform != 'darwin'",
+    "qasync>=0.27,<1 ; sys_platform != 'darwin'",
+    "pyobjc-framework-Cocoa>=11,<13 ; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov>=4.0",
+    "grpcio-tools>=1.60",  # 重新生成 *_pb2.py 才需要
+    "pyinstaller>=6.0",    # 打 Windows .exe 才需要
+]
+
+[project.urls]
+Repository = "https://github.com/mkuiwu/Doppelvoice-cross-platform"
+Upstream = "https://github.com/Tianqi-Bu/Doppelvoice"
+
+[project.scripts]
+doppelvoice = "doppelvoice.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

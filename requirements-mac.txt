@@ -1,0 +1,10 @@
+# Mac 菜单栏原型不依赖 Qt；与原工程共享音频和协议模块。
+websockets>=14,<17
+sounddevice>=0.4.6,<1
+soundfile>=0.12,<1
+numpy>=2,<3
+python-dotenv>=1,<2
+loguru>=0.7,<1
+soxr>=1,<2
+protobuf>=6.31.1,<7
+pyobjc-framework-Cocoa>=11,<13
