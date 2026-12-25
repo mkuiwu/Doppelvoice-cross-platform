@@ -94,11 +94,17 @@ jobs:
             dist/Doppelvoice-macOS-*.dmg.sha256
             dist/Doppelvoice-macOS-*.build-info.txt
       - name: Publish GitHub Release asset
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/ci-') || startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
+          if [[ "$GITHUB_REF_NAME" == ci-* ]]; then
+            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+              gh release create "$GITHUB_REF_NAME" --prerelease --generate-notes
+          else
+            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+              gh release create "$GITHUB_REF_NAME" --generate-notes
+          fi
           gh release upload "$GITHUB_REF_NAME" \
             dist/Doppelvoice-macOS-*.zip \
             dist/Doppelvoice-macOS-*.sha256 \
