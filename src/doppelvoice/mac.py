@@ -1,36 +1,42 @@
-"""macOS 菜单栏入口：python -m doppelvoice.mac。"""
+"""macOS menu bar entry point: python -m doppelvoice.mac."""
 from __future__ import annotations
 
 import ctypes
 import fcntl
+import os
+import queue
+import threading
 import time
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 import AppKit as A
 import objc
 from loguru import logger
 
-from doppelvoice.audio.devices import list_unique_devices
-from doppelvoice.audio.routing import is_local_output, preferred_monitor
-from doppelvoice.config import AppConfig, Credentials, PROJECT_ROOT
-from doppelvoice.gui.mac_session import PressController
+from doppelvoice.config import AppConfig, Credentials, PROJECT_ROOT, PROVIDERS
+from doppelvoice.engine.factory import session_config
+from doppelvoice.gui.env_io import select_provider, write_env
+from doppelvoice.gui.mac_home import SpeechPanel
+from doppelvoice.gui.mac_session import ACTIVE_MODES, LOCAL_MODES, PressController
+from doppelvoice.gui.mac_usage_window import MacUsageWindowController
+from doppelvoice.gui.preferences import preference_values
+from doppelvoice.gui.restart import restart_application
+from doppelvoice.gui.usage_history import UsageLedger
 from doppelvoice.keychain import mac_credentials
-from doppelvoice.utils.log import setup_logging
+from doppelvoice.utils.log import safe_error_message, setup_logging
 
-_RIGHT_COMMAND_MASK = 0x10  # NX_DEVICERCMDKEYMASK
-_RIGHT_OPTION_MASK = 0x40   # NX_DEVICERALTKEYMASK
-_ROUTES = ('meeting', 'local', 'both')
-
-# CGEventSourceKeyState 对右侧修饰键可能返回左键键码或 false；原始 flags 包含
-# 设备相关的左右键位，适合每 40ms 读取。这里只读当前修饰键状态，不监听输入内容。
+_RIGHT_COMMAND_MASK = 0x10
+_RIGHT_OPTION_MASK = 0x40
+_FLAGS = ('hotkeys', 'warm', 'font_size', 'show_source', 'dump_audio_to_disk', 'log_subtitle_text')
+# Device-specific bits distinguish the two sides of the keyboard without monitoring text.
 _flags_state = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics').CGEventSourceFlagsState
 _flags_state.argtypes = (ctypes.c_int32,)
 _flags_state.restype = ctypes.c_uint64
 
 
 def microphone_permission() -> str:
-    # 查询本进程的 AVAuthorizationStatus，不触发授权请求或直接读 TCC 数据库。
     try:
         device = objc.lookUpClass('AVCaptureDevice')
         status = device.authorizationStatusForMediaType_('soun')
@@ -40,132 +46,76 @@ def microphone_permission() -> str:
 
 
 def right_option(flags: int) -> bool:
-    """Return whether the right Option modifier is held."""
     return bool(flags & _RIGHT_OPTION_MASK)
 
 
 def right_command(flags: int) -> bool:
-    """Return whether the right Command modifier is held."""
     return bool(flags & _RIGHT_COMMAND_MASK)
+
+
+def _keychain_job(cred: Credentials):
+    result = queue.SimpleQueue()
+
+    def read_key():
+        effective = cred
+        try:
+            found = mac_credentials(cred.provider)
+            if found and found.provider == cred.provider:
+                effective = replace(cred, api_key=found.api_key, app_key='', access_key='')
+        except Exception:
+            logger.warning('Keychain unavailable for {}', cred.provider)
+        result.put(effective)
+
+    threading.Thread(target=read_key, daemon=True).start()
+    return result
 
 
 class MacPanel(A.NSObject):
     @objc.python_method
     def build(self):
-        self.session = PressController()
+        self.cfg = AppConfig.load(allow_missing=True)
+        self.ledger = UsageLedger()
+        self.session = PressController(ledger=self.ledger, on_record=self._recorded)
+        self._profiles = {self.cfg.provider: self.cfg.credentials}
+        self._resolved = set()
+        self._key_result = _keychain_job(self.cfg.credentials)
+        self._probe = self._probe_key = None
+        self._selfcheck_audio = None
+        self._after_stop = None
+        self._message = ''
+        self._day = None
+        self.settings = self.usage_controller = None
         A.NSBundle.bundleWithPath_('/System/Library/Frameworks/AVFoundation.framework').load()
         self.permission = microphone_permission()
         self.next_permission_check = time.monotonic() + 1
         self.key_status = '等待快捷键'
-        keychain = mac_credentials()
-        try:
-            self.cfg = AppConfig.load(credentials=keychain)
-        except RuntimeError:
-            self.cfg = None
-            self.session.message = '无需密钥即可试听原声 · 翻译需填入豆包语音 API Key'
-        self.last_view = None
         self.window = A.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            ((0, 0), (480, 676)), A.NSWindowStyleMaskTitled | A.NSWindowStyleMaskClosable,
+            ((0, 0), (504, 646)), A.NSWindowStyleMaskTitled | A.NSWindowStyleMaskClosable,
             A.NSBackingStoreBuffered, False)
         self.window.setReleasedWhenClosed_(False)
         self.window.setDelegate_(self)
-        self.window.setTitle_('Doppelvoice  ·  Zoom 同传')
+        self.window.setTitle_('Doppelvoice · 实时同传')
         self.window.center()
-        content = self.window.contentView()
-
-        def place(view, x, y, width, height=26):
-            view.setFrame_(((x, y), (width, height)))
-            content.addSubview_(view)
-            return view
-
-        def label(text, y, height=20, size=13, bold=False):
-            view = A.NSTextField.wrappingLabelWithString_(text)
-            view.setFont_((A.NSFont.boldSystemFontOfSize_ if bold else A.NSFont.systemFontOfSize_)(size))
-            if size < 13:
-                view.setTextColor_(A.NSColor.secondaryLabelColor())
-            return place(view, 22, y, 436, height)
-
-        def button(text, action, x, y, width):
-            return place(A.NSButton.buttonWithTitle_target_action_(text, self, action), x, y, width, 30)
-
-        label('右 Option 翻译 · 右 ⌘ + 右 Option 原声', 630, 26, 19, True)
-        label('原声先按右 ⌘。请戴耳机、调低音量，避免麦克风回授。', 605)
-        self.route = place(A.NSPopUpButton.alloc().initWithFrame_pullsDown_(
-            ((0, 0), (160, 26)), False), 18, 571, 168)
-        self.route.addItemsWithTitles_(['仅会议输出', '仅本地试听', '会议 + 耳返'])
-        self.route.setTarget_(self)
-        self.route.setAction_('routeChanged:')
-        self.monitor = place(A.NSPopUpButton.alloc().initWithFrame_pullsDown_(
-            ((0, 0), (240, 26)), False), 190, 571, 272)
-        names = [dev.name for dev in list_unique_devices('output') if is_local_output(dev.name)]
-        self.monitor.addItemWithTitle_('请选择试听耳机…')
-        self.monitor.addItemsWithTitles_(names)
-        preferred = preferred_monitor(names)
-        if preferred:
-            self.monitor.selectItemWithTitle_(preferred)
-        self.route_hint = label('', 540, 24, 12)
-        self.mic = place(A.NSPopUpButton.alloc().initWithFrame_pullsDown_(
-            ((0, 0), (240, 26)), False), 18, 500, 272)
-        self.mic.addItemWithTitle_('系统默认麦克风')
-        for dev in list_unique_devices('input'):
-            if 'blackhole' not in dev.name.lower():
-                self.mic.addItemWithTitle_(dev.name)
-        if self.cfg and self.cfg.audio.input_device:
-            self.mic.selectItemWithTitle_(self.cfg.audio.input_device)
-        self.test = button('发送 Zoom 测试音', 'testAudio:', 295, 499, 168)
-        self.mic_info = place(A.NSTextField.labelWithString_(''), 22, 464, 272, 22)
-        self.mic_info.setFont_(A.NSFont.systemFontOfSize_(12))
-        self.selfcheck_btn = button('录 5 秒并回放', 'selfcheck:', 295, 460, 168)
-        self.selfcheck_btn.setToolTip_('切到「仅本地试听」后使用。自动关麦再回放，不上传、不存文件。')
-
-        def meter(title, x):
-            place(A.NSTextField.labelWithString_(title), x, 432, 36, 20)
-            bar = place(A.NSProgressIndicator.alloc().init(), x + 37, 434, 166, 16)
-            bar.setIndeterminate_(False)
-            bar.setMaxValue_(1.)
-            return bar
-
-        self.input_meter = meter('输入', 22)
-        self.output_meter = meter('输出', 250)
-        self.diagnostics = label('', 404, 22, 12)
-        self.secret = place(A.NSSecureTextField.alloc().init(), 22, 365, 306)
-        self.secret.setPlaceholderString_('豆包语音 API Key · 仅本次使用')
-        self.apply = button('使用密钥', 'applyKey:', 332, 363, 131)
-        self.key_source = '钥匙串' if keychain else '本机配置'
-        self.warm = place(A.NSButton.checkboxWithTitle_target_action_(
-            '预热并复用连接（空闲 60 秒后释放）', self, 'toggleWarm:'), 22, 319, 305)
-        self.warm.setState_(A.NSControlStateValueOn)
-        self.check = button('测试连接', 'checkConnection:', 332, 317, 131)
-        self.hotkey = place(A.NSButton.checkboxWithTitle_target_action_(
-            '启用全局发言快捷键', self, 'toggleKey:'), 22, 283, 304)
-        self.hotkey.setState_(A.NSControlStateValueOn)
-        self.manual = button('手动开始', 'toggleMic:', 332, 281, 131)
-        self.state = label('', 229, 44, 14, True)
-        self.source = label('', 171, 52)
-        self.target = label('', 110, 58, 15, True)
-        self.usage = label('', 52, 53, 12)
-        label('仅翻译上传豆包，原声不上传。关闭面板后仍运行。', 18, 20, 12)
-        button('退出', 'quitApp:', 386, 14, 77)
-        self.window.makeFirstResponder_(self.mic)
-        if self.cfg:
-            self.session.prepare(self.cfg, True)
+        self.home = SpeechPanel(self.window, self)
+        self.session.message = '正在读取所选服务商凭据…'
         self.render()
 
     @objc.python_method
     def install(self):
-        # 为密钥输入框提供标准的 ⌘V、⌘A 操作。
         bar = A.NSMenu.alloc().init()
-        for title, commands in [('Doppelvoice', [('退出', 'terminate:', 'q')]),
-                                ('编辑', [('粘贴', 'paste:', 'v'), ('全选', 'selectAll:', 'a')])]:
+        for title, commands in [('Doppelvoice', [('设置…', 'showPreferences:', ','), ('退出', 'terminate:', 'q')]),
+                                ('编辑', [('剪切', 'cut:', 'x'), ('复制', 'copy:', 'c'),
+                                        ('粘贴', 'paste:', 'v'), ('全选', 'selectAll:', 'a')])]:
             sub = A.NSMenu.alloc().initWithTitle_(title)
             for text, action, key in commands:
-                sub.addItemWithTitle_action_keyEquivalent_(text, action, key)
+                item = sub.addItemWithTitle_action_keyEquivalent_(text, action, key)
+                if action == 'showPreferences:':
+                    item.setTarget_(self)
             bar.addItemWithTitle_action_keyEquivalent_(title, None, '').setSubmenu_(sub)
         A.NSApp().setMainMenu_(bar)
         self.item = A.NSStatusBar.systemStatusBar().statusItemWithLength_(A.NSVariableStatusItemLength)
         self.item.button().setTarget_(self)
         self.item.button().setAction_('showPanel:')
-        self.last_view = None
         self.render()
         self.timer = A.NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
             0.04, self, 'tick:', None, True)
@@ -177,170 +127,312 @@ class MacPanel(A.NSObject):
     def showPanel_(self, sender):
         A.NSApp().activateIgnoringOtherApps_(True)
         self.window.makeKeyAndOrderFront_(None)
-        # 窗口真正成为 key window 后再指定初始焦点；未激活启动时文本框可能意外
-        # 继承 field editor，导致快捷键看起来被“暂停”。用户仍可点击密钥框编辑。
-        self.window.makeFirstResponder_(self.mic)
+        self.window.makeFirstResponder_(None)
 
     def quitApp_(self, sender):
         A.NSApp().terminate_(None)
 
+    def restartApp_(self, sender):
+        if self.session.mode == 'idle':
+            try:
+                restart_application()
+            except OSError:
+                self._message = '重启失败，请检查启动脚本。'
+                return
+            A.NSApp().terminate_(None)
+
+    def more_(self, sender):
+        menu = A.NSMenu.alloc().initWithTitle_('更多')
+        menu.setAutoenablesItems_(False)
+        for title, action in [('音频与设备…', 'audioPreferences:'), ('高级设置…', 'advancedPreferences:'),
+                              ('发送 BlackHole 测试音', 'testAudio:'), ('重新启动', 'restartApp:'),
+                              ('退出 Doppelvoice', 'quitApp:')]:
+            item = menu.addItemWithTitle_action_keyEquivalent_(title, action, '')
+            item.setTarget_(self)
+            item.setEnabled_(action == 'quitApp:' or self.session.mode == 'idle')
+            if action == 'testAudio:' and self.cfg.audio.output_mode == 'local':
+                item.setEnabled_(False)
+        menu.popUpMenuPositioningItem_atLocation_inView_(None, (0, 30), sender)
+
+    def showUsage_(self, sender):
+        try:
+            if self.usage_controller is None:
+                controller = MacUsageWindowController.alloc().init()
+                controller.build(self.ledger)
+                self.usage_controller = controller
+            self.usage_controller.show()
+        except Exception:
+            logger.exception('Failed to show macOS usage window')
+            self._message = '无法打开运行统计，请查看诊断日志。'
+
+    @objc.python_method
+    def _recorded(self, record):
+        self._day = None
+        if self.usage_controller and self.usage_controller.window.isVisible():
+            self.usage_controller.refresh_view()
+
     def windowWillClose_(self, notification):
-        # 按钮开启的试听不应在隐藏面板后继续占用麦克风。
-        if self.session.mode in ('preview', 'selfcheck'):
+        self._after_stop = None
+        if self.session.mode in ('preview', 'passthrough', 'selfcheck', 'manual'):
             self.session.stop()
 
     def suspend_(self, notification):
+        self._after_stop = None
         self.session.stop()
         self.session.prepare(None, False)
-        self.warm.setState_(A.NSControlStateValueOff)
-        self.hotkey.setState_(A.NSControlStateValueOff)
-        self.render()
-
-    def applyKey_(self, sender):
-        key = self.secret.stringValue().strip()
-        if not key or not key.isascii() or not key.isprintable() or ' ' in key:
-            self.session.message = '请输入有效的豆包语音 API Key，不要带空格'
-        else:
-            # 不写磁盘或环境变量。
-            self.cfg = AppConfig.load(credentials=Credentials(api_key=key))
-            self.key_source = '临时密钥'
-            self.secret.setStringValue_('')
-            self.window.makeFirstResponder_(self.mic)
-            self.session.message = '已载入密钥 · 可点击测试连接'
-            self.session.prepare(self.cfg, bool(self.warm.state()))
-        self.render()
-
-    def toggleWarm_(self, sender):
-        self.session.message = '按需连接 · 每次翻译结束即断开'
-        self.session.prepare(self.cfg, bool(self.warm.state()))
-        self.render()
-
-    def checkConnection_(self, sender):
-        if self.cfg:
-            self.session.check_connection(self.config())
+        self.cfg = replace(self.cfg, hotkeys=False, warm=False)
+        if self.settings:
+            self.settings.window.close()
+        self._message = '已暂停快捷键和预热，可在设置中重新启用。'
         self.render()
 
     @objc.python_method
-    def config(self):
-        mic = self.mic.titleOfSelectedItem() if self.mic.indexOfSelectedItem() > 0 else None
-        monitor = self.monitor.titleOfSelectedItem() if self.monitor.indexOfSelectedItem() > 0 else None
-        base = self.cfg or AppConfig(credentials=Credentials())
-        return replace(base, audio=replace(base.audio, input_device=mic, monitor_device=monitor,
-                                           output_mode=_ROUTES[self.route.indexOfSelectedItem()]))
+    def _poll_keychain(self):
+        if self._key_result is None:
+            return
+        try:
+            cred = self._key_result.get_nowait()
+        except queue.Empty:
+            return
+        self._key_result = None
+        if cred.provider == self.cfg.provider:
+            self._resolved.add(cred.provider)
+            self._profiles[cred.provider] = cred
+            self.cfg = replace(self.cfg, credentials=cred)
+            if self.session.mode == 'idle':
+                self._apply_connection()
 
-    def routeChanged_(self, sender):
-        self.session.message = '待机 · 翻译需要密钥，原声无需密钥'
+    @objc.python_method
+    def _apply_connection(self):
+        self.session.prepare(self.cfg, self.cfg.warm and self.cfg.provider == 'doubao' and self._can_translate())
+        self.session.message = ('待机 · 请戴耳机，避免麦克风回授' if self._can_translate()
+                                else '先配置翻译服务，原声直通无需密钥。')
+
+    @objc.python_method
+    def _can_translate(self):
+        return (self._key_result is None and self.cfg.credentials.ready and
+                not (self.cfg.provider == 'qwen' and 'zhen' in (self.cfg.translation.source_language,
+                                                               self.cfg.translation.target_language)))
+
+    @objc.python_method
+    def _open_preferences(self, tab):
+        if self.session.mode != 'idle':
+            return
+        try:
+            if not self.settings:
+                from doppelvoice.gui.mac_preferences import MacPreferences
+                controller = MacPreferences.alloc().init()
+                controller.build(self)
+                self.settings = controller
+            if self.settings.window.isVisible():
+                self.settings.window.makeKeyAndOrderFront_(None)
+                return
+            self._cancel_probe()
+            self.settings.show(tab)
+        except Exception:
+            logger.exception('Failed to open preferences')
+            self._message = '设置暂时不可用，请检查本机配置。'
+
+    def showPreferences_(self, sender):
+        self._open_preferences('providers')
+
+    def audioPreferences_(self, sender):
+        self._open_preferences('audio')
+
+    def advancedPreferences_(self, sender):
+        self._open_preferences('advanced')
+
+    @objc.python_method
+    def preferences(self):
+        for name in PROVIDERS:
+            if name not in self._profiles:
+                self._profiles[name] = select_provider(self.cfg, name)
+        return dict(provider=self.cfg.provider, profiles=dict(self._profiles), audio=self.cfg.audio,
+                    translation=self.cfg.translation, **{key: getattr(self.cfg, key) for key in _FLAGS})
+
+    @objc.python_method
+    def _candidate(self, draft):
+        if self.session.mode != 'idle':
+            raise ValueError('请等发言和播放结束后再修改设置。')
+        name = draft['provider']
+        cred = draft['profiles'][name]
+        if name not in PROVIDERS or cred.provider != name:
+            raise ValueError('服务商凭据不匹配')
+        previous = self._profiles[name]
+        # A pending Keychain read can complete while a preferences draft is open.
+        if not cred.api_key and previous.api_key and not cred.app_key:
+            cred = replace(cred, api_key=previous.api_key)
+        if name == 'qwen' and (cred.workspace, cred.region) != (previous.workspace, previous.region):
+            if previous.api_key and cred.api_key == previous.api_key:
+                raise ValueError('切换工作空间或地域后，请填写对应的 API Key。')
+        cfg = replace(self.cfg, credentials=cred, audio=draft['audio'], translation=draft['translation'],
+                      **{key: draft[key] for key in _FLAGS})
+        if name == 'qwen' and 'zhen' in cfg.direction:
+            raise ValueError('千问需要指定单一的目标语言。')
+        return cfg
+
+    @objc.python_method
+    def save_preferences(self, draft):
+        updated = self._candidate(draft)
+        name, cred = updated.provider, updated.credentials
+        old = self._profiles[name]
+        changed_key = (old.api_key, old.app_key, old.access_key) != (cred.api_key, cred.app_key, cred.access_key)
+        values = preference_values(updated)
+        # A temporary API key never overwrites or rebinds an existing key on disk.
+        if name == 'qwen' and not old.api_key and not changed_key:
+            values.update(DASHSCOPE_WORKSPACE=cred.workspace, QWEN_REGION=cred.region)
+        write_env(values)
+        os.environ.update(values)
+        self._cancel_probe()
+        self.session.prepare(None, False)
+        self.session.error = self.session.source = self.session.target = ''
+        self._message = ''
+        self.cfg = updated
+        self._profiles[name] = cred
+        if changed_key:
+            self._resolved.add(name)
+        self._key_result = None
+        if name not in self._resolved:
+            self._key_result = _keychain_job(cred)
+            self.session.message = '正在读取所选服务商凭据…'
+        else:
+            self._apply_connection()
         self.render()
 
-    def toggleKey_(self, sender):
-        if not self.hotkey.state() and self.session.mode in ('hold', 'raw'):
-            self.session.stop()
+    @objc.python_method
+    def probe_preferences(self, draft):
+        cfg = self._candidate(draft)
+        self._cancel_probe()
+        if cfg.provider not in self._resolved and cfg.credentials.api_key == self._profiles[cfg.provider].api_key:
+            self._probe_key = (cfg, _keychain_job(cfg.credentials))
+        else:
+            self._start_probe(cfg)
+
+    @objc.python_method
+    def _start_probe(self, cfg):
+        if not cfg.credentials.ready:
+            raise ValueError('请先配置所选服务商的凭据。')
+        self._probe = self.session.probe(session_config(cfg))
+
+    @objc.python_method
+    def _cancel_probe(self):
+        if self._probe:
+            self._probe.cancel()
+        self._probe = self._probe_key = None
+
+    @objc.python_method
+    def _poll_probe(self):
+        if not self._probe_key and not self._probe:
+            return
+        if not self.settings or not self.settings.window.isVisible():
+            self._cancel_probe()
+            return
+        try:
+            if self._probe_key:
+                cfg, results = self._probe_key
+                try:
+                    cred = results.get_nowait()
+                except queue.Empty:
+                    return
+                self._probe_key = None
+                self._start_probe(replace(cfg, credentials=cred))
+            if not self._probe.done():
+                return
+            future, self._probe = self._probe, None
+            elapsed = future.result()
+        except Exception as exc:
+            self.settings.probe_result(safe_error_message(exc) or '请检查网络或密钥', False)
+        else:
+            self.settings.probe_result(f'鉴权通过 · {elapsed} ms · 未发送音频', True)
+
+    @objc.python_method
+    def test_preferences(self, draft):
+        if self.session.mode != 'idle' or not draft['audio'].monitor_device:
+            raise ValueError('请先停止发言并选择本地耳机。')
+        self._selfcheck_audio = replace(draft['audio'], output_mode='local', output_device=None)
+        self._message = ''
+        self._cancel_probe()
+        self.session.selfcheck(replace(self.cfg, audio=self._selfcheck_audio))
+        self.showPanel_(None)
         self.render()
 
     def toggleMic_(self, sender):
-        if self.session.mode in ('manual', 'hold', 'raw', 'preview'):
+        if self.session.mode in (*ACTIVE_MODES, 'selfcheck'):
             self.session.stop()
-        elif self.cfg:
-            self.session.start(self.config(), 'manual')
+        elif self.session.mode == 'idle':
+            if not self._can_translate():
+                self.showPreferences_(None)
+                return
+            if self.settings and self.settings.window.isVisible():
+                self.settings.window.makeKeyAndOrderFront_(None)
+                return
+            self._message = ''
+            self.session.start(self.cfg, 'manual')
+        self.render()
+
+    def secondary_(self, sender):
+        if self.session.mode in (*LOCAL_MODES, 'selfcheck'):
+            self._after_stop = 'audio' if self.session.mode == 'selfcheck' else 'translate'
+            self.session.stop()
+        elif self.session.mode != 'idle':
+            self.showUsage_(None)
+        elif self.settings and self.settings.window.isVisible():
+            self.settings.window.makeKeyAndOrderFront_(None)
+        else:
+            self._message = ''
+            self.session.start(self.cfg, 'passthrough')
         self.render()
 
     def testAudio_(self, sender):
-        if self.session.mode == 'preview':
-            self.session.stop()
-        elif self.config().audio.output_mode == 'local':
-            self.session.start(self.config(), 'preview')
-        else:
+        if self.cfg.audio.output_mode != 'local':
+            self._message = ''
             self.session.tone()
-        self.render()
-
-    def selfcheck_(self, sender):
-        if self.session.mode == 'selfcheck':
-            self.session.stop()
-        elif self.config().audio.output_mode == 'local':
-            self.session.selfcheck(self.config())
-        self.render()
 
     def tick_(self, timer):
+        self._poll_keychain()
+        self._poll_probe()
         flags = int(A.NSEvent.modifierFlags()) | int(_flags_state(1))
-        option = right_option(flags)
-        command = right_command(flags)
-        ready = self.hotkey.state() and not self.secret.currentEditor()
-        status = ('快捷键暂停' if not ready else '识别到原声组合键' if option and command
-                  else '识别到右 Option' if option else '右 ⌘ 已按下' if command else '等待快捷键')
-        if status != self.key_status:
-            logger.debug('Hotkey status changed: {} (raw_flags={:#x}, enabled={}, toggle={}, editing={})',
-                         status, flags, ready, self.hotkey.state(), bool(self.secret.currentEditor()))
-            logger.info('Hotkey status: {}', status)
-            self.key_status = status
+        option, command = right_option(flags), right_command(flags)
+        editing = self.settings is not None and self.settings.window.isVisible()
+        ready = self.cfg.hotkeys and not editing
+        self.key_status = ('快捷键暂停' if not ready else '识别到原声组合键' if option and command
+                           else '识别到右 Option' if option else '等待快捷键')
         if self.window.isVisible() and time.monotonic() >= self.next_permission_check:
             self.permission = microphone_permission()
             self.next_permission_check = time.monotonic() + 1
-        cfg = self.config() if option and ready else None
-        self.session.key(option and not command, option and command, cfg, enabled=bool(ready))
+        cfg = self.cfg if command or self._can_translate() else None
+        self.session.key(option and not command, option and command, cfg, enabled=ready)
+        if self.session.mode != 'idle':
+            self._message = ''
         self.session.poll()
+        if self.session.mode == 'idle' and self._after_stop:
+            action, self._after_stop = self._after_stop, None
+            if not self.session.error:
+                if action == 'audio':
+                    self.audioPreferences_(None)
+                elif self.window.isVisible():
+                    self.toggleMic_(None)
         self.render()
 
     @objc.python_method
     def render(self):
+        if self._day != date.today():
+            self._today_cost = self.ledger.summary('today')['cost']
+            self._day = date.today()
         s = self.session
-        route = _ROUTES[self.route.indexOfSelectedItem()]
-        stats = s.stats
-        self.input_meter.setDoubleValue_(stats.input_level)
-        self.output_meter.setDoubleValue_(stats.output_level)
-        summary = stats.summary()
-        if summary != self.diagnostics.stringValue():
-            self.diagnostics.setStringValue_(summary)
-        info = f'麦克风：{self.permission}  ·  {self.key_status}'
-        if info != self.mic_info.stringValue():
-            self.mic_info.setStringValue_(info)
-        view = (s.mode, s.message, s.source, s.target, s.seconds_in, s.seconds_out,
-                bool(self.cfg), bool(self.hotkey.state()), route, self.key_source, s.tokens, s.reports, s.unreported)
-        if view == self.last_view:
-            return
-        self.last_view = view
-        idle = s.mode == 'idle'
-        active = s.mode in ('hold', 'raw', 'manual', 'preview')
-        for widget in (self.mic, self.route, self.secret, self.apply):
-            widget.setEnabled_(idle)
-        self.check.setEnabled_(idle and bool(self.cfg))
-        self.warm.setEnabled_(idle and bool(self.cfg))
-        self.monitor.setEnabled_(idle and route != 'meeting')
-        self.route_hint.setStringValue_({
-            'local': '只送所选耳机，不写 BlackHole。翻译仍需联网。',
-            'meeting': '只送 BlackHole 2ch，请在 Zoom 中选择它作为麦克风。',
-            'both': '同时送耳机和 BlackHole 2ch，Zoom 也能收到。',
-        }[route])
-        self.test.setTitle_(('停止试听' if s.mode == 'preview' else '试听原声')
-                            if route == 'local' else '发送 Zoom 测试音')
-        self.test.setEnabled_(idle or s.mode == 'preview')
-        self.selfcheck_btn.setTitle_('取消自检' if s.mode == 'selfcheck' else '录 5 秒并回放')
-        self.selfcheck_btn.setEnabled_((idle and route == 'local') or s.mode == 'selfcheck')
-        self.manual.setEnabled_((bool(self.cfg) and idle) or (active and s.mode != 'preview'))
-        self.manual.setTitle_('停止采集' if active and s.mode != 'preview' else '手动翻译')
-        self.secret.setPlaceholderString_(f'已载入：{self.key_source} · 可替换' if self.cfg else '豆包语音 API Key · 仅本次使用')
-        msg = s.message
-        if idle and not self.hotkey.state() and msg.startswith('待机'):
-            msg = '快捷键已暂停 · 可手动开始'
-        self.state.setStringValue_(msg)
-        self.source.setStringValue_(s.source[-84:] or '原文将在这里显示')
-        self.target.setStringValue_(s.target[-138:] or 'Translated speech will appear here.')
-        u = s.tokens
-        detail = (f'已回报 Token：输入音频 {u.input_audio:g} · 输出文本 {u.output_text:g} · 输出音频 {u.output_audio:g}'
-                  if s.reports else '暂无服务端 Token 回报')
-        if s.unreported:
-            detail += f'\n{s.unreported} 次未回报，按音频时长估算，不含文字。'
-        self.usage.setStringValue_(f'本次启动 · 输入 {s.seconds_in:.1f} 秒 / 译音 {s.seconds_out:.1f} 秒 · 标价约 ¥{s.cost:.5f}\n{detail}')
+        self.home.render(self.cfg, s, self._can_translate(), self._key_result is not None,
+                         self._today_cost, self.permission, self.key_status, self._selfcheck_audio, self._message)
         if hasattr(self, 'item'):
-            recording = '准备中' if msg.startswith('正在打开') else '● 收音'
-            title = {'hold': recording, 'raw': '● 原声', 'preview': '● 试听', 'manual': recording,
-                     'selfcheck': '● 自检', 'finishing': '译 ···', 'tone': '♫ 测试'}.get(s.mode)
-            default = {'meeting': 'DV 译', 'local': 'DV 试听', 'both': 'DV 双路'}[route]
-            self.item.button().setTitle_(title or ('译 !' if msg.startswith('失败') else default))
-            self.item.button().setToolTip_(msg)
+            default = {'meeting': 'DV 译', 'local': 'DV 试听', 'both': 'DV 双路'}[self.cfg.audio.output_mode]
+            title = ('DV 原' if s.mode in LOCAL_MODES else 'DV 译中' if s.mode in ('hold', 'manual')
+                     else 'DV 收尾' if s.mode == 'finishing' else 'DV 自检' if s.mode == 'selfcheck' else default)
+            if self.item.button().title() != title:
+                self.item.button().setTitle_(title)
+            if self.item.button().toolTip() != s.message:
+                self.item.button().setToolTip_(s.message)
 
 
 def main():
-    # 防止重复双击产生两路音频和重复计费。锁随进程退出自动释放。
     with Path(__file__).open('rb') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

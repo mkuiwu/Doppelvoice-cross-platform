@@ -1,114 +1,109 @@
-# Doppelvoice · Windows and macOS cross-platform edition
+# Doppelvoice · 会议语音翻译
 
-[中文使用说明](README.zh-CN.md) · [Architecture](docs/en/ARCHITECTURE.md) · [Troubleshooting](docs/en/TROUBLESHOOTING.md)
+**你说中文，对方听到英文。想用原声说一句？换个按键就行，不用切换会议麦克风。**
 
-Hold one key to speak through Doubao's speech translator, or hold two to send your own voice directly to Zoom. You don't need to change your meeting microphone when switching modes. **Local passthrough never calls Doubao and needs no API key.**
+Doppelvoice 把你说的话翻译成语音，通过虚拟麦克风送进 Zoom、Teams、腾讯会议等支持选择麦克风的应用。它只处理你的发言，不会自动采集或翻译其他参会者的声音。
 
-| Platform | Hold to translate | Hold for local voice | Doppelvoice output | Zoom microphone |
-|---|---|---|---|---|
-| Windows | Right Alt | Right Ctrl + Right Alt | `CABLE Input` | `CABLE Output` |
-| macOS | Right Option | Right Command + Right Option | `BlackHole 2ch` | `BlackHole 2ch` |
+> [!TIP]
+> **目前在 Mac 上支持最好。** macOS 是优先开发和验证的平台，提供原生菜单栏、全局快捷键和登录钥匙串支持。Windows 也有桌面界面，但新版尚未完成 Windows 实机联调。
 
-For local voice, **hold Right Ctrl or Right Command first**, then add Right Alt or Right Option. Wait for the local voice indicator before speaking. Release to stop capture. Let go of all keys and wait for idle before switching modes; translated speech may still be playing. Global shortcuts can activate in other apps, so turn them off when using conflicting shortcuts or typing with AltGr.
+[Mac 快速开始](#mac-快速开始) · [接入会议](#接入会议) · [Windows 安装](#windows-安装) · [配置与排障](README.zh-CN.md) · [English](README.en.md)
 
-```text
-Translation: physical mic → Doubao → translated voice → virtual cable → Zoom
-Local voice: physical mic → local audio passthrough  → virtual cable → Zoom
-```
+![左侧为 Mac 待机面板，右侧为翻译中的双语字幕、输入输出电平和本次费用](docs/images/macos/overview.png)
 
-Only your outgoing speech is processed. The app does not automatically capture or translate the other participants. The default translation is Chinese to English, preserving your voice without a separate training recording. Translation latency depends on connection setup, network conditions, and sentence length.
+*本文图片来自 macOS 原生界面，字幕、设备和费用均为示例数据。*
 
-## Headphone preview
+## 在会议里怎么用
 
-The default is **Meeting only**. Choose **Local preview only** and select headphones to listen without opening a virtual cable. On Mac, click 试听原声 to start and 停止试听 to stop. Both platforms support the two-key passthrough shortcut without credentials. Translation still sends audio to Doubao and can incur charges. Mute Zoom independently if it uses a physical microphone. Use **Meeting + monitor** to hear what goes to the virtual cable. Stop speaking and let playback finish before changing the route. Use headphones at low volume to avoid feedback.
+假设你正在用中文介绍发布计划。按住 **右 Option** 说完一句，松开后，Doppelvoice 会继续播完剩余译音。下一句要报英文项目名，等面板回到待机，先按住 **右 ⌘**，再按 **右 Option**，看到「原声中」后直接说。两次发言都走同一个会议麦克风。
 
-## Install from this repository
+| 功能 | 你可以怎么用 |
+| --- | --- |
+| 翻译与原声 | 按住说话，松开停止采集。也可以点主面板按钮开始或停止。原声直通不需要 API Key。 |
+| 双语字幕与音色 | 对照原文和译文，按需调大字号。支持的模型可从当次发言提取音色，无需预录。 |
+| 两家翻译服务 | 在豆包同传和阿里云千问之间手动切换。一次发言只用一家，失败不会把音频自动转发给另一家。 |
+| 会前自检与耳返 | 先用 5 秒本地回放检查麦克风，再选择只听译音、只发给会议，或两边同时听。 |
+| 单次用量 | 查看每次发言的输入和输出时长、费用来源，排查「说了话却没听到译音」的原因。 |
 
-Use the source tree in this repository. Upstream Windows binaries do not include this edition's shortcuts. The commands below use Python 3.12.
+## Mac 快速开始
 
-```sh
+准备好 Git、Python 3.12 和一副耳机。**只做本地录音自检，不需要密钥、虚拟声卡或会议账号。**
+
+```bash
 git clone https://github.com/mkuiwu/Doppelvoice-cross-platform.git
 cd Doppelvoice-cross-platform
-```
-
-### Windows
-
-Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and restart if prompted. From Command Prompt in the repository root:
-
-```cmd
-py -3.12 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-gui.bat
-```
-
-After installation, double-click `gui.bat` to open the Qt window. Select a physical microphone and `CABLE Input` as the output. If you use the continuous translation button, stop that session before using the shortcuts.
-
-### macOS
-
-Install [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole). From Terminal in the repository root:
-
-```sh
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements-mac.txt
 ./Doppelvoice.command
 ```
 
-After installation, double-click `Doppelvoice.command` and leave Terminal open. Closing the panel keeps the app in the menu bar; click `DV 译` to reopen it. Check the shortcut toggle after sleep or switching users. Before joining a call, the panel's Zoom test tone can check output routing without opening your microphone or going online.
+以后可以双击 `Doppelvoice.command` 启动，运行时保留终端窗口。关掉面板后，点菜单栏的 **DV** 即可重新打开。
 
-## Check Zoom before joining a call
+### 1. 先确认自己能听见
 
-1. Choose a physical microphone in Doppelvoice and grant microphone permission when prompted. Under Zoom → Settings → Audio, select the microphone from the table above and use headphones as the speaker. Do not route your system audio to the virtual cable.
-2. **No key required:** click Test Mic in Zoom, use the two-key shortcut to speak, release, and check the playback. If silent, verify microphone permissions and the direction of the virtual cable.
-3. **Translation:** enable Doubao simultaneous interpretation. Copy `.env.example` to `.env`, enter `DOUBAO_API_KEY` from the [Doubao Voice console](https://console.volcengine.com/speech/new/setting/apikeys), and restart the app. On macOS you can alternatively enter a temporary key in the panel. Test a non-sensitive sentence with the single key, waiting until the translation finishes before stopping Zoom's test recording.
-4. Unmute Zoom when you want participants to hear you. **Muting Zoom does not stop Doppelvoice from sending translation input to Doubao.** Stop capture in Doppelvoice when not in use.
+戴好耳机，打开 **设置 → 音频与设备**，选实体麦克风和耳机，点「录 5 秒并回放」。说一句话，录满后应用会先关麦，再通过耳机播放。录音只在内存中处理。
 
-### Troubleshooting and Mac connection options
+自检不会保存修改。自检结束后重新打开设置，选 **仅本地试听** 和耳机，点「保存设置」。这样下一步试听译音时，声音不会送入虚拟麦克风。
 
-- **No microphone signal:** choose **Local preview only**, select physical headphones, then click **录 5 秒并回放**. The app records five seconds in memory, closes the microphone, and replays to the selected headphones without using Doubao or a virtual cable. A quiet-input warning means the mic returned frames but almost no signal. An absent-output warning means the replay path did not produce audio; check the device and its volume.
-- **Test connection is not a translation test:** it verifies the API session without capturing audio. Use the single shortcut for translation or click **手动翻译** (manual translation). The source subtitle and target subtitle appear above the status fields. **Translation sent / translated audio received** counters show whether audio left the mic and whether the service returned sound.
-- **Translation vs. original voice:** Mac uses right Option alone to translate, or right Command first and then right Option for the original voice. Windows uses right Alt alone to translate, or right Ctrl first and then right Alt for passthrough. Passing a right Command through while pressing right Option triggers local passthrough, not translation.
-- **Mac credentials:** the app first reads the login-keychain application password named `doubao-同传` with account `voicemodel`; otherwise configure `.env` or enter a temporary key in the panel. The key remains in memory. Never put the key in this README or Git.
-- **Warm connection:** the default is on. It opens a WebSocket without creating a translation session until speech begins, then retains the idle connection for at most 60 seconds after playback finishes. It sends no keepalive audio while idle. Untick the option to reconnect for every speech turn. Token counters come from the service when reported, otherwise the displayed estimate is based on audio duration and excludes text; refer to the provider bill for actual charges.
-- **Mac hotkeys:** the panel shows whether right Option/Command is detected. A text field in edit mode pauses global shortcuts; click a non-text control or reopen the panel before speaking. If no key is detected, check the **enable global shortcut** checkbox and grant microphone access to the app that actually launched it (for example Ghostty/Terminal).
+![音频与设备：选择实体麦克风、BlackHole 和耳机，底部可开始五秒自检](docs/images/macos/audio.png)
 
-## Configuration
+### 2. 选一家翻译服务
 
-See [.env.example](.env.example) for available settings. Variables can also be set in your environment.
+打开 **设置 → 翻译服务商**，按你已有的账号选一家即可。翻译需要开通对应的云服务，可能产生费用。
 
-| Variable | Default | Notes |
-|---|---|---|
-| `DOUBAO_API_KEY` | Empty | Preferred for translation; takes priority over the legacy pair |
-| `DOUBAO_APP_KEY` / `DOUBAO_ACCESS_KEY` | Empty | Legacy authentication requires both values |
-| `DOUBAO_RESOURCE_ID` | `volc.service_type.10053` | Doubao AST 2.0 resource ID |
-| `SOURCE_LANG` / `TARGET_LANG` | `zh` / `en` | `zh`, `en`, `ja`, `id`, `es`, `pt`, `de`, `fr`; `zhen` on both sides enables Chinese/English auto-detection for one input stream |
-| `MODE` | `s2s` | `s2s` for speech; `s2t` for text-only continuous translation |
-| `DENOISE` | `0` | Set to `1` for server-side denoising |
-| `SPEAKER_ID` | Empty | Leave empty to retain your voice where supported, or supply a preset voice |
-| `INPUT_DEVICE` / `OUTPUT_DEVICE` | Default input / virtual cable | Device name substrings. The output defaults to `CABLE Input` on Windows and `BlackHole 2ch` on macOS |
-| `LOG_LEVEL` | `INFO` | Set to `DEBUG` for verbose logs |
-| `DUMP_AUDIO` / `LOG_SUBTITLE` | Off | Diagnostic recording or subtitle logging; leave off unless needed |
+| 服务 | 需要填写 | 适合的用法 |
+| --- | --- | --- |
+| [豆包同传 2.0](https://console.volcengine.com/speech/new/setting/apikeys) | 语音 API Key；兼容旧版双密钥 | 指定语言方向，或用 `zhen` 在同一支麦克风上自动中英互译。可选连接预热。 |
+| [阿里云千问 LiveTranslate](https://bailian.console.aliyun.com/) | 同一地域的业务空间 ID 和 API Key | 自动识别源语言，指定一种目标语言。支持北京和新加坡地域，发言时按需连接。 |
 
-Check [Doubao's API documentation](https://docs.volcengine.com/docs/doubao-voice/simultaneous-interpretation?lang=zh) for supported language pairs and voices. For Windows CLI and continuous translation:
+点「测试连接」只验证服务能否建立会话，不会开麦。通过后点「保存设置」，到「语言与音色」确认目标语言。回到主面板，按住右 Option 说一句非敏感短句，松开后听译音。
+
+![翻译服务商：豆包和千问二选一，千问可选择地域、填写业务空间并测试连接](docs/images/macos/providers.png)
+
+Mac 设置里输入的临时密钥只在本次运行有效。希望下次自动读取？见[登录钥匙串与配置文件](README.zh-CN.md#保存凭据)。
+
+## 接入会议
+
+要让参会者听到译音，Mac 需安装 [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole)，Windows 需安装 [VB-CABLE](https://vb-audio.com/Cable/)。在 Doppelvoice 里选 **仅虚拟麦输出**，想同时听到自己发出的声音则选 **虚拟麦 + 耳返**。
+
+| 平台 | Doppelvoice 输出 | 会议软件的麦克风 | 按住翻译 | 按住原声直通 |
+| --- | --- | --- | --- | --- |
+| **macOS（推荐）** | `BlackHole 2ch` | `BlackHole 2ch` | 右 Option | 右 ⌘ → 右 Option |
+| Windows | `CABLE Input` | `CABLE Output` | 右 Alt | 右 Ctrl → 右 Alt |
+
+组合键里的箭头表示**按住前一个键，再按后一个键**。会议扬声器仍选耳机，不要把系统输出改到虚拟声卡。入会前可以用会议软件的「测试麦克风」录一段原声，确认线路正确，再试翻译。
+
+## 看懂每次发言的费用
+
+点击主面板左下角的 **运行统计**。选「近 7 天」看费用趋势，或按服务商筛选，点一条记录查看麦克风采集、上传、收到译音和输出设备的情况。
+
+![运行统计：按日期和服务商筛选费用趋势，右侧展示单次发言详情](docs/images/macos/usage.png)
+
+优先按服务商回报的用量折算标价；缺少回报时，按音频时长估算，不含文本费用。**未收到译音不代表没有费用**，实际扣款以服务商账单为准。
+
+## Windows 安装
+
+在命令提示符中运行以下命令。请使用本仓库源码，上游安装包不含本版全部功能。
 
 ```cmd
-run.bat --list-devices
-run.bat --check
-run.bat --source en --target zh
+git clone https://github.com/mkuiwu/Doppelvoice-cross-platform.git
+cd Doppelvoice-cross-platform
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+gui.bat
 ```
 
-`--check` verifies API connectivity; it is not an offline microphone test.
+以后双击 `gui.bat` 启动。先完成本地自检，再按上表选择虚拟声卡的两端。若右 Alt 同时用作 AltGr，可在「高级设置」关闭全局快捷键。
 
-## Privacy and troubleshooting
+## 隐私与使用边界
 
-- `.env` is ignored by Git but stores credentials as plain text. Do not share it.
-- Translation sends audio to Doubao and may incur usage fees. Review the [service terms](https://www.volcengine.com/docs/82379/1394617) before using sensitive content. Local passthrough bypasses Doubao but your meeting app can still transmit the sound.
-- Use headphones to avoid picking up remote speech through your microphone. If a Bluetooth headset sounds muffled, try the laptop's microphone or a USB microphone instead.
-- The [upstream Windows setup guide](docs/en/SETUP.md) and [screenshot](docs/images/screenshot.png) describe the original app. Follow the installation steps above for this edition.
+- **会议软件静音不会阻止 Doppelvoice 上传翻译音频。** 不需要翻译时，请松开快捷键或点击「停止翻译」。
+- 原声直通不向翻译服务发送音频，但在会议输出模式下，会议软件仍会把原声发送给参会者。
+- 默认不保存录音和字幕正文。运行统计会在本机保存时间、设备、用量等记录。不要公开 `.env`、运行日志或账本。
+- 音色效果和翻译延迟受服务商、网络和麦克风影响。请以获得授权的声音和内容使用本工具。
 
-## License and acknowledgements
+## 项目说明
 
-Based on [Tianqi-Bu/Doppelvoice](https://github.com/Tianqi-Bu/Doppelvoice) under the [MIT license](LICENSE). See [third-party notices](THIRD_PARTY_LICENSES.md) and [contribution guidelines](CONTRIBUTING.md).
+基于 [Tianqi-Bu/Doppelvoice](https://github.com/Tianqi-Bu/Doppelvoice) 的跨平台衍生版本，保留 [MIT 许可](LICENSE)。感谢 [Seed LiveInterpret](https://seed.bytedance.com/en/seed_liveinterpret)、[阿里云百炼](https://help.aliyun.com/zh/model-studio/livetranslate-realtime-websocket-access)、[Sokuji](https://github.com/kizuna-ai-lab/sokuji) 以及虚拟声卡项目。
 
-- [ByteDance Seed LiveInterpret 2.0](https://seed.bytedance.com/en/seed_liveinterpret) — speech translation model
-- [kizuna-ai-lab/sokuji](https://github.com/kizuna-ai-lab/sokuji) — protobuf reference
-- [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and [BlackHole](https://github.com/ExistentialAudio/BlackHole) — virtual audio routing
+[更新记录](CHANGELOG.md) · [第三方声明](THIRD_PARTY_LICENSES.md) · [参与贡献](CONTRIBUTING.md) · [反馈问题](https://github.com/mkuiwu/Doppelvoice-cross-platform/issues)

@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from dataclasses import dataclass
 from typing import AsyncIterator, Optional
 from urllib.parse import urlparse
 
 import websockets
 from loguru import logger
 
+from doppelvoice.engine.base import TranslationEvent
 from doppelvoice.engine.protocol import ast_pb, events_pb, STATUS_SUCCESS, EventType
 from doppelvoice.engine.usage import TokenUsage
 from doppelvoice.config import AppConfig
@@ -39,23 +39,10 @@ def _validate_ws_url(url: str) -> None:
         )
 
 
-@dataclass(frozen=True)
-class TranslationEvent:
-    """对上层暴露的事件。frozen=True：跨线程/跨协程的值对象，禁止变更。"""
-    kind: str                            # "audio" | "source_text" | "target_text"
-                                         # | "session_started" | "session_finished"
-                                         # | "error" | "usage" | "raw"
-    audio: Optional[bytes] = None
-    text: Optional[str] = None
-    raw_event: Optional[int] = None
-    status_code: Optional[int] = None
-    message: Optional[str] = None
-    is_definite: bool = False            # 句子终态（SourceSubtitleEnd / TranslationSubtitleEnd）
-    usage: TokenUsage | None = None
-
-
 class DoubaoClient:
     def __init__(self, cfg: AppConfig):
+        if cfg.provider != 'doubao':
+            raise ValueError('Doubao requires its own credentials')
         self.cfg = cfg
         self.ws: Optional[websockets.WebSocketClientProtocol] = None
         self.session_id: str = ""

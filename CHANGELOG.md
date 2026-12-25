@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+### Added
+- Choose Doubao Seed LiveInterpret 2.0 or Alibaba Cloud Qwen LiveTranslate. Each turn uses one provider, with no automatic fallback.
+- Native macOS speech panel and separate preferences, with a corresponding Qt interface for Windows. macOS is the primary supported platform; the new Windows UI still needs hardware validation.
+- Local run history with provider and date filters, cost trends, per-turn details, and labels distinguishing usage reports from duration estimates.
+- Chinese landing page with macOS interface images, a configuration guide and an English quick start.
+
+### Changed
+- Device routing, language, voice and shortcut preferences are saved separately from day-to-day speaking controls.
+- Local passthrough is available by button or shortcut. Five-second checks play back locally without a cloud key.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

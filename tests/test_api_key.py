@@ -13,7 +13,7 @@ from doppelvoice.utils.log import safe_error_message
 @pytest.fixture
 def env(monkeypatch):
     values = {}
-    monkeypatch.setattr("doppelvoice.config.load_dotenv", lambda *args: None)
+    monkeypatch.setattr("doppelvoice.config.load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.setattr("doppelvoice.config.os", SimpleNamespace(getenv=values.get))
     return values
 

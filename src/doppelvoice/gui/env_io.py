@@ -5,7 +5,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from doppelvoice.config import Credentials, PROJECT_ROOT
+from doppelvoice.config import AppConfig, Credentials, PROJECT_ROOT, PROVIDERS
 
 
 def env_path() -> Path:
@@ -47,6 +47,8 @@ def write_env(updates: dict[str, str], *, preserve_unknown: bool = True) -> None
     """把 updates 合并写回 .env。
     - preserve_unknown=True 时保留 .env 里我们没改的那些行（包括注释）
     """
+    if any(any(ch in value for ch in '\r\n\0') or '${' in value for value in updates.values()):
+        raise ValueError('配置值中不能包含换行、空字符或变量引用')
     p = env_path()
     existing_lines: list[str] = []
     seen_keys: set[str] = set()
@@ -100,7 +102,25 @@ def has_credentials(cred: Credentials | None = None) -> bool:
     """运行中使用配置快照，避免每轮热键检测读盘；无参时只检查 .env。"""
     if cred is None:
         env = read_env()
-        cred = Credentials(api_key=env.get("DOUBAO_API_KEY", ""),
-                           app_key=env.get("DOUBAO_APP_KEY", ""),
-                           access_key=env.get("DOUBAO_ACCESS_KEY", ""))
-    return bool(cred.api_key.strip() or (cred.app_key.strip() and cred.access_key.strip()))
+        if env.get('TRANSLATION_PROVIDER', '').lower() == 'qwen':
+            return Credentials(provider='qwen', api_key=env.get('DASHSCOPE_API_KEY', ''),
+                               workspace=env.get('DASHSCOPE_WORKSPACE', ''),
+                               region=env.get('QWEN_REGION', 'cn-beijing')).ready
+        mode = env.get('DOUBAO_AUTH_MODE', '')
+        cred = Credentials(api_key='' if mode == 'legacy' else env.get("DOUBAO_API_KEY", ""),
+                           app_key='' if mode == 'api' else env.get("DOUBAO_APP_KEY", ""),
+                           access_key='' if mode == 'api' else env.get("DOUBAO_ACCESS_KEY", ""))
+    return cred.ready
+
+
+def select_provider(cfg: AppConfig, provider: str) -> Credentials:
+    if provider == cfg.provider:
+        return cfg.credentials
+    return Credentials.from_env(provider, allow_missing=True)
+
+
+def remember_provider(provider: str) -> None:
+    if provider not in PROVIDERS:
+        raise ValueError('Unknown translation provider')
+    write_env({'TRANSLATION_PROVIDER': provider})
+    os.environ['TRANSLATION_PROVIDER'] = provider

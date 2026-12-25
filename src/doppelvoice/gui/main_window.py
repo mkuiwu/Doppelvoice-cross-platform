@@ -1,780 +1,634 @@
-"""主窗口：现代化布局，菜单栏 + 工具栏 + 状态徽章 + 输入电平 + 双字幕 + 状态栏。"""
+"""Qt 桌面端发言面板。配置只在 SettingsDialog 编辑；音频任务只使用会话快照。"""
 from __future__ import annotations
 
 import asyncio
 import sys
 from dataclasses import replace
-from typing import Optional
+from datetime import date, datetime
+from time import monotonic
 
 from loguru import logger
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication,
-    QCheckBox,
-    QComboBox,
-    QHBoxLayout,
-    QLabel,
-    QMainWindow,
-    QMessageBox,
-    QPushButton,
-    QSizePolicy,
-    QSplitter,
-    QStatusBar,
-    QToolBar,
-    QVBoxLayout,
-    QWidget,
+    QApplication, QFrame, QHBoxLayout, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from doppelvoice.audio import devices as audio_devices
-from doppelvoice.audio.routing import is_local_output, is_virtual_device, preferred_monitor
-from doppelvoice.config import AppConfig
+from doppelvoice.audio.routing import is_local_output, is_virtual_device
+from doppelvoice.config import AppConfig, AudioConfig, Credentials
 from doppelvoice.gui import platform_shortcuts
 from doppelvoice.gui.bus import GuiEventBus
 from doppelvoice.gui.env_io import has_credentials
 from doppelvoice.gui.i18n import I18n
 from doppelvoice.gui.mac_session import PressController
+from doppelvoice.gui.restart import restart_application
 from doppelvoice.gui.settings_dialog import SettingsDialog
-from doppelvoice.gui.subtitle_view import SubtitleView
-from doppelvoice.gui.theme import ThemeName, stylesheet
-from doppelvoice.gui.widgets.audio_meter import AudioLevelMeter
-from doppelvoice.gui.widgets.status_badge import StatusBadge
+from doppelvoice.gui.theme import ThemeName, stylesheet, tokens
+from doppelvoice.gui.usage_dialog import UsageDialog
+from doppelvoice.gui.usage_history import UsageLedger, new_record
+from doppelvoice.gui.widgets.speech_panel import Caption, DeviceRow, WavePanel, icon, label
 from doppelvoice.pipeline.orchestrator import Orchestrator
+from doppelvoice.utils.log import safe_error_message
 
-# 豆包同传 2.0 公开 API 支持的语言代码（来自官方接入文档 1756902，2025-10-11）
-# zhen = 中英互译（自动双向，源/目标都填 zhen）
-SUPPORTED_LANGS: tuple[str, ...] = ("zh", "en", "ja", "id", "es", "pt", "de", "fr", "zhen")
+
+def _row(parent=None, spacing=10):
+    layout = QHBoxLayout(parent)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(spacing)
+    return layout
+
+
+def _button(action, name='quietButton'):
+    button = QPushButton()
+    button.setObjectName(name)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    button.clicked.connect(lambda: action())
+    return button
+
+
+def _repolish(widget):
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    widget.update()
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, cfg: AppConfig, i18n: I18n, theme: ThemeName = "dark"):
+    def __init__(self, cfg: AppConfig, i18n: I18n, theme: ThemeName = 'light'):
         super().__init__()
-        self.cfg = cfg
-        self.i18n = i18n
-        self._theme = theme
+        self.cfg, self.i18n, self._theme = cfg, i18n, theme
         self.bus = GuiEventBus()
-        self.orchestrator: Optional[Orchestrator] = None
-        self.run_task: Optional[asyncio.Task] = None
-        self.press = PressController() if sys.platform == 'win32' else None
+        self.ledger = UsageLedger()
+        self.press = PressController(ledger=self.ledger)
+        self.orchestrator: Orchestrator | None = None
+        self.run_task: asyncio.Task | None = None
+        self._usage_dialog = None
+        self._settings = None
+        self._quitting = self._restart = self._exit_ready = False
         self._last_key = None
-        self._press_status = None
-        self._sentence_count = 0
-        self._audio_bytes = 0
-        # 电平表数据：从 orchestrator.capture.peak_level 拉，未启动时为 0
-
-        self.setWindowTitle("Doppelvoice")
-        self.resize(960, 760)
-        self._quitting: bool = False
-
+        self._after_stop = None
+        self._state = 'idle'  # Presentation only. press.mode and run_task own the actual interlock.
+        self._stopping = False
+        self._started = 0.
+        self._day = None
+        self._audio = cfg.audio
+        self.setWindowTitle('Doppelvoice')
+        self.resize(504, 670)
+        self.setMinimumWidth(480)
         self._build_ui()
-        self._wire_signals()
-        self._refresh_device_lists()
-        self._apply_translations()
-        self.i18n.language_changed.connect(self._apply_translations)
-
-        self._metrics_timer = QTimer(self)
-        self._metrics_timer.setInterval(150)  # 电平表 ~6Hz 更新足够流畅
-        self._metrics_timer.timeout.connect(self._tick_metrics)
-        self._metrics_timer.start()
-        self._press_timer = QTimer(self)
-        if self.press is not None:
-            self._press_timer.timeout.connect(self._tick_press)
-            self._press_timer.start(40)
-            QApplication.instance().aboutToQuit.connect(self.press.close)
-
-    # ── UI ──
-    def _build_ui(self) -> None:
-        self._build_menubar()
-        self._build_toolbar()
-
-        central = QWidget()
-        central.setObjectName("central")
-        self.setCentralWidget(central)
-        outer = QVBoxLayout(central)
-        outer.setContentsMargins(20, 14, 20, 14)
-        outer.setSpacing(14)
-
-        # 头部：标题 + 状态徽章
-        header = QHBoxLayout()
-        title = QLabel("Doppelvoice")
-        title.setObjectName("title")
-        self.subtitle_label = QLabel("")
-        self.subtitle_label.setObjectName("muted")
-        title_box = QVBoxLayout()
-        title_box.setSpacing(2)
-        title_box.addWidget(title)
-        title_box.addWidget(self.subtitle_label)
-        header.addLayout(title_box)
-        header.addStretch(1)
-        self.status_badge = StatusBadge()
-        self.status_badge.set_state("idle", self.i18n.t("status.idle"))
-        header.addWidget(self.status_badge)
-        outer.addLayout(header)
-
-        self.hotkeys = QCheckBox()
-        self.hotkeys.setChecked(True)
-        self.hotkeys.setVisible(self.press is not None)
-        outer.addWidget(self.hotkeys)
-
-        # 设备配置行
-        cfg_row = QHBoxLayout()
-        cfg_row.setSpacing(10)
-        self.input_label = QLabel()
-        self.output_label = QLabel()
-        self.input_dev = QComboBox()
-        self.output_dev = QComboBox()
-        self.refresh_btn = QPushButton()
-        cfg_row.addWidget(self.input_label)
-        cfg_row.addWidget(self.input_dev, 1)
-        cfg_row.addWidget(self.output_label)
-        cfg_row.addWidget(self.output_dev, 1)
-        cfg_row.addWidget(self.refresh_btn)
-        outer.addLayout(cfg_row)
-
-        route_row = QHBoxLayout()
-        route_row.setSpacing(10)
-        self.output_mode_label = QLabel()
-        self.output_mode = QComboBox()
-        for mode in ('meeting', 'local', 'both'):
-            self.output_mode.addItem(self.i18n.t(f'config.mode.{mode}'), mode)
-        self._select_combo_by_data(self.output_mode, self.cfg.audio.output_mode, fallback='meeting')
-        self.monitor_label = QLabel()
-        self.monitor_dev = QComboBox()
-        self.selfcheck_btn = QPushButton()
-        self.selfcheck_btn.setVisible(self.press is not None)
-        route_row.addWidget(self.output_mode_label)
-        route_row.addWidget(self.output_mode)
-        route_row.addWidget(self.monitor_label)
-        route_row.addWidget(self.monitor_dev, 1)
-        route_row.addWidget(self.selfcheck_btn)
-        outer.addLayout(route_row)
-        self.monitor_hint = QLabel()
-        self.monitor_hint.setObjectName('muted')
-        self.monitor_hint.setWordWrap(True)
-        outer.addWidget(self.monitor_hint)
-        self._update_output_controls()
-
-        # 语种行
-        lang_row = QHBoxLayout()
-        self.src_lang_label = QLabel()
-        self.src_lang = QComboBox()
-        self.arrow_label = QLabel("→")
-        self.arrow_label.setStyleSheet("font-size: 16px; padding: 0 6px;")
-        self.tgt_lang_label = QLabel()
-        self.tgt_lang = QComboBox()
-        # 实际项填充延迟到 _populate_language_combos()，i18n 切换时会重绘
-        self._populate_language_combos()
-        lang_row.addWidget(self.src_lang_label)
-        lang_row.addWidget(self.src_lang)
-        lang_row.addWidget(self.arrow_label)
-        lang_row.addWidget(self.tgt_lang_label)
-        lang_row.addWidget(self.tgt_lang)
-        lang_row.addStretch(1)
-        outer.addLayout(lang_row)
-
-        # 输入电平
-        meter_row = QHBoxLayout()
-        self.meter_label = QLabel()
-        self.meter_label.setObjectName("muted")
-        self.meter_label.setMinimumWidth(80)
-        self.audio_meter = AudioLevelMeter()
-        meter_row.addWidget(self.meter_label)
-        meter_row.addWidget(self.audio_meter, 1)
-        self.output_meter_label = QLabel()
-        self.output_meter_label.setObjectName('muted')
-        self.output_meter = AudioLevelMeter()
-        meter_row.addWidget(self.output_meter_label)
-        meter_row.addWidget(self.output_meter, 1)
-        outer.addLayout(meter_row)
-        self.diagnostics = QLabel()
-        self.diagnostics.setObjectName('muted')
-        outer.addWidget(self.diagnostics)
-
-        # 双字幕
-        split = QSplitter(Qt.Orientation.Vertical)
-        self.src_view = SubtitleView()
-        self.tgt_view = SubtitleView()
-        src_wrap = self._wrap_titled(self.src_view, "subtitle.source")
-        tgt_wrap = self._wrap_titled(self.tgt_view, "subtitle.target")
-        self.src_wrap_label = src_wrap.findChild(QLabel)
-        self.tgt_wrap_label = tgt_wrap.findChild(QLabel)
-        split.addWidget(src_wrap)
-        split.addWidget(tgt_wrap)
-        split.setSizes([300, 380])
-        outer.addWidget(split, 1)
-
-        # 状态栏
-        self.status_bar = QStatusBar()
-        self.setStatusBar(self.status_bar)
-        self.metric_label = QLabel("")
-        self.status_bar.addPermanentWidget(self.metric_label)
-
-    def _wrap_titled(self, view: QWidget, _key: str) -> QWidget:
-        w = QWidget()
-        v = QVBoxLayout(w)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(6)
-        label = QLabel()
-        label.setObjectName("h2")
-        v.addWidget(label)
-        v.addWidget(view, 1)
-        return w
-
-    def _build_menubar(self) -> None:
-        mb = self.menuBar()
-        mb.clear()
-
-        self.menu_file = mb.addMenu("")
-        self.act_settings = QAction(self)
-        self.act_settings.setShortcut(QKeySequence("Ctrl+,"))
-        self.act_settings.triggered.connect(self._open_settings)
-        self.menu_file.addAction(self.act_settings)
-        self.menu_file.addSeparator()
-        self.act_exit = QAction(self)
-        self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))
-        self.act_exit.triggered.connect(self.close)
-        self.menu_file.addAction(self.act_exit)
-
-        self.menu_view = mb.addMenu("")
-        self.act_theme_dark = QAction(self, checkable=True)
-        self.act_theme_light = QAction(self, checkable=True)
-        theme_group = QActionGroup(self)
-        theme_group.addAction(self.act_theme_dark)
-        theme_group.addAction(self.act_theme_light)
-        self.act_theme_dark.setChecked(self._theme == "dark")
-        self.act_theme_light.setChecked(self._theme == "light")
-        self.act_theme_dark.triggered.connect(lambda: self._set_theme("dark"))
-        self.act_theme_light.triggered.connect(lambda: self._set_theme("light"))
-        self.menu_view.addAction(self.act_theme_dark)
-        self.menu_view.addAction(self.act_theme_light)
-
-        self.menu_lang = mb.addMenu("")
-        self.act_lang_zh = QAction(self, checkable=True)
-        self.act_lang_en = QAction(self, checkable=True)
-        lang_group = QActionGroup(self)
-        lang_group.addAction(self.act_lang_zh)
-        lang_group.addAction(self.act_lang_en)
-        self.act_lang_zh.setChecked(self.i18n.lang == "zh")
-        self.act_lang_en.setChecked(self.i18n.lang == "en")
-        self.act_lang_zh.triggered.connect(lambda: self.i18n.set_language("zh"))
-        self.act_lang_en.triggered.connect(lambda: self.i18n.set_language("en"))
-        self.menu_lang.addAction(self.act_lang_zh)
-        self.menu_lang.addAction(self.act_lang_en)
-
-        self.menu_help = mb.addMenu("")
-        self.act_about = QAction(self)
-        self.act_about.triggered.connect(self._show_about)
-        self.act_docs = QAction(self)
-        self.act_docs.triggered.connect(lambda: QDesktopServices.openUrl(
-            QUrl("https://github.com/")
-        ))
-        self.menu_help.addAction(self.act_docs)
-        self.menu_help.addAction(self.act_about)
-
-    def _build_toolbar(self) -> None:
-        tb = QToolBar()
-        tb.setMovable(False)
-        tb.setFloatable(False)
-        self.addToolBar(tb)
-
-        self.start_btn = QPushButton()
-        self.start_btn.setObjectName("primary")
-        self.start_btn.setMinimumWidth(140)
-        self.stop_btn = QPushButton()
-        self.stop_btn.setObjectName("danger")
-        self.stop_btn.setMinimumWidth(120)
-        self.stop_btn.setEnabled(False)
-        self.settings_btn = QPushButton()
-        self.clear_btn = QPushButton()
-
-        tb.addWidget(self.start_btn)
-        tb.addWidget(self.stop_btn)
-        tb.addSeparator()
-        tb.addWidget(self.clear_btn)
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        tb.addWidget(spacer)
-        tb.addWidget(self.settings_btn)
-
-    def _wire_signals(self) -> None:
-        self.start_btn.clicked.connect(self._on_start)
-        self.stop_btn.clicked.connect(self._on_stop)
-        self.clear_btn.clicked.connect(self._clear_subtitles)
-        self.refresh_btn.clicked.connect(self._refresh_device_lists)
-        self.settings_btn.clicked.connect(self._open_settings)
-        self.output_mode.currentIndexChanged.connect(self._update_output_controls)
-        self.selfcheck_btn.clicked.connect(self._on_selfcheck)
-        # zhen 模式互锁：源/目标其一选 zhen 时另一端自动跟随；箭头形状随之切换
-        self.src_lang.currentIndexChanged.connect(self._on_lang_changed)
-        self.tgt_lang.currentIndexChanged.connect(self._on_lang_changed)
-
         self.bus.source_text.connect(self.src_view.feed)
         self.bus.target_text.connect(self.tgt_view.feed)
-        self.bus.target_text.connect(self._count_sentence)
-        self.bus.audio_received.connect(self._on_audio)
-        self.bus.error.connect(self._on_error)
-        self.bus.status.connect(self._on_status)
+        self.bus.error.connect(self._error)
+        self.i18n.language_changed.connect(self._render)
+        self._settings_saved()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(40)
+        QApplication.instance().aboutToQuit.connect(self.press.close)
 
-    def _apply_translations(self) -> None:
-        i = self.i18n
-        self.subtitle_label.setText(i.t("app.subtitle"))
-        self.hotkeys.setText(i.t('ptt.hotkeys'))
-        self.menu_file.setTitle(i.t("menu.file"))
-        self.act_settings.setText(i.t("menu.file.settings"))
-        self.act_exit.setText(i.t("menu.file.exit"))
-        self.menu_view.setTitle(i.t("menu.view"))
-        self.act_theme_dark.setText(i.t("menu.view.theme.dark"))
-        self.act_theme_light.setText(i.t("menu.view.theme.light"))
-        self.menu_lang.setTitle(i.t("menu.lang"))
-        self.act_lang_zh.setText(i.t("menu.lang.zh"))
-        self.act_lang_en.setText(i.t("menu.lang.en"))
-        self.menu_help.setTitle(i.t("menu.help"))
-        self.act_about.setText(i.t("menu.help.about"))
-        self.act_docs.setText(i.t("menu.help.docs"))
-        self.start_btn.setText("▶  " + i.t("action.start"))
-        self.stop_btn.setText("■  " + i.t("action.stop"))
-        self.clear_btn.setText(i.t("action.clear_subtitles"))
-        self.settings_btn.setText(i.t("action.settings"))
-        self.input_label.setText(i.t("config.input_device"))
-        self.output_label.setText(i.t("config.output_device"))
-        self.output_mode_label.setText(i.t('config.output_mode'))
-        for index in range(self.output_mode.count()):
-            mode = self.output_mode.itemData(index)
-            self.output_mode.setItemText(index, i.t(f'config.mode.{mode}'))
-        self.monitor_label.setText(i.t('config.monitor_device'))
-        self.monitor_hint.setText(i.t('config.monitor_hint'))
-        self.output_dev.setPlaceholderText(i.t('config.pick_output'))
-        self.monitor_dev.setPlaceholderText(i.t('config.pick_monitor'))
-        self.selfcheck_btn.setText(
-            i.t('ptt.selfcheck.cancel') if self.press is not None and self.press.mode == 'selfcheck'
-            else i.t('ptt.selfcheck.record')
-        )
-        self.input_dev.setItemText(0, i.t('ptt.default_input'))
-        self.refresh_btn.setText("↻  " + i.t("action.refresh_devices"))
-        self.src_lang_label.setText(i.t("config.source_lang"))
-        self.tgt_lang_label.setText(i.t("config.target_lang"))
-        self.meter_label.setText(i.t("stats.audio_level"))
-        self.output_meter_label.setText(i.t('stats.output_level'))
-        if self.src_wrap_label is not None:
-            self.src_wrap_label.setText(i.t("subtitle.source"))
-        if self.tgt_wrap_label is not None:
-            self.tgt_wrap_label.setText(i.t("subtitle.target"))
-        # 状态徽章重绘：state property 是映射后的值（idle/busy/running/error），
-        # 但 i18n 表里只有 idle/running/error 等"原始 key"。直接读 status_key 才能查到翻译。
-        cur_key = str(self.status_badge.property("status_key") or "idle")
-        self.status_badge.set_state(
-            self.status_badge.property("state") or "idle",
-            i.t(f"status.{cur_key}"),
-        )
-        # 语言下拉显示文本随 UI 语言更新
-        if hasattr(self, "src_lang") and self.src_lang.count() > 0:
-            self._populate_language_combos()
+    def _tr(self, zh, en):
+        return en if self.i18n.lang == 'en' else zh
 
-    # ── 语言下拉填充 / i18n 重绘 ──
-    def _populate_language_combos(self) -> None:
-        """填充源/目标语言下拉，按当前 i18n 显示本地化语言名。
+    def _build_ui(self):
+        central = QWidget()
+        central.setObjectName('central')
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        body = QVBoxLayout()
+        body.setContentsMargins(24, 6, 24, 18)
+        body.setSpacing(16)
+        layout.addLayout(body, 1)
 
-        - 显示文本：本地化的语言全名（如 "中文" / "Japanese"）
-        - userData：豆包 API 接受的代码（zh/en/ja/id/es/pt/de/fr/zhen）
-        保留当前选择，避免重绘后跳到第一项。
-        """
-        prev_src = self.src_lang.currentData() or self.cfg.translation.source_language
-        prev_tgt = self.tgt_lang.currentData() or self.cfg.translation.target_language
-        # blockSignals 防止填充期间触发不必要的回调
-        self.src_lang.blockSignals(True)
-        self.tgt_lang.blockSignals(True)
-        try:
-            self.src_lang.clear()
-            self.tgt_lang.clear()
-            for code in SUPPORTED_LANGS:
-                label = self.i18n.t(f"config.lang.{code}")
-                self.src_lang.addItem(label, code)
-                self.tgt_lang.addItem(label, code)
-            self._select_combo_by_data(self.src_lang, prev_src, fallback="zh")
-            self._select_combo_by_data(self.tgt_lang, prev_tgt, fallback="en")
-        finally:
-            self.src_lang.blockSignals(False)
-            self.tgt_lang.blockSignals(False)
+        top = _row()
+        self.feedback = label('feedback')
+        self.feedback.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.settings_btn = _button(self._open_settings)
+        top.addWidget(self.feedback, 1)
+        top.addWidget(self.settings_btn)
+        body.addLayout(top)
 
-    @staticmethod
-    def _select_combo_by_data(combo: QComboBox, data: str, *, fallback: str) -> None:
-        for i in range(combo.count()):
-            if combo.itemData(i) == data:
-                combo.setCurrentIndex(i)
-                return
-        for i in range(combo.count()):
-            if combo.itemData(i) == fallback:
-                combo.setCurrentIndex(i)
-                return
+        heading = _row()
+        logo = label('logo')
+        logo.setFixedSize(34, 34)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo.setPixmap(icon('audio', '#ffffff', 22).pixmap(22, 22))
+        heading.addWidget(logo)
+        heading.addWidget(label('brand', 'Doppelvoice'))
+        heading.addStretch()
+        self.provider_btn = _button(self._open_settings)
+        self.badge = label('badge')
+        heading.addWidget(self.provider_btn)
+        heading.addWidget(self.badge)
+        body.addLayout(heading)
+        self.wave = WavePanel()
+        body.addWidget(self.wave, 5)
 
-    def _on_lang_changed(self) -> None:
-        """zhen（中英互译）模式互锁：源和目标必须同为 zhen 或同非 zhen。
+        self.pages = QStackedWidget()
+        self.pages.setMinimumHeight(110)
+        self.shortcuts = QWidget()
+        cards = _row(self.shortcuts, 12)
+        self.translate_hint = label('shortTranslate')
+        self.raw_hint = label('shortRaw')
+        for text, keys in ((self.translate_hint, 'Right Alt'), (self.raw_hint, 'Right Ctrl  +  Right Alt')):
+            card = QFrame()
+            card.setObjectName('shortcutCard')
+            items = QVBoxLayout(card)
+            items.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            items.setSpacing(10)
+            items.addWidget(text, 0, Qt.AlignmentFlag.AlignHCenter)
+            items.addWidget(label('keycap', keys), 0, Qt.AlignmentFlag.AlignHCenter)
+            cards.addWidget(card, 1)
+        self.pages.addWidget(self.shortcuts)
+        self.captions = QWidget()
+        captions = QVBoxLayout(self.captions)
+        captions.setContentsMargins(2, 1, 2, 1)
+        captions.setSpacing(7)
+        self.src_view, self.tgt_view = Caption(), Caption()
+        self.src_tag, self.tgt_tag = label('sourceTag'), label('targetTag')
+        for caption, tag, stretch in ((self.src_view, self.src_tag, 1), (self.tgt_view, self.tgt_tag, 2)):
+            line = _row()
+            line.addWidget(tag, 0, Qt.AlignmentFlag.AlignTop)
+            line.addWidget(caption, 1)
+            captions.addLayout(line, stretch)
+        self.pages.addWidget(self.captions)
+        self.note = QWidget()
+        note = QVBoxLayout(self.note)
+        note.setContentsMargins(0, 0, 0, 0)
+        note.setSpacing(7)
+        note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.note_icon = label('noteIcon')
+        self.note_icon.setFixedSize(34, 34)
+        self.note_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.note_title, self.note_tip = label('noteTitle'), label('noteTip')
+        for item in (self.note_icon, self.note_title, self.note_tip):
+            note.addWidget(item, 0, Qt.AlignmentFlag.AlignCenter)
+        self.pages.addWidget(self.note)
+        body.addWidget(self.pages, 3)
 
-        - 用户把 sender 改成 zhen → 把另一端也设为 zhen
-        - 用户把 sender 改成非 zhen，但另一端还是 zhen → 把另一端默认成 zh/en 中合适的一个
-        - 否则不动另一端
-        都用 blockSignals 防止互改触发递归。
-        """
-        sender = self.sender()
-        src_code = self.src_lang.currentData()
-        tgt_code = self.tgt_lang.currentData()
-        other = self.tgt_lang if sender is self.src_lang else self.src_lang
-        sender_code = src_code if sender is self.src_lang else tgt_code
-        other_code = tgt_code if sender is self.src_lang else src_code
+        devices = QFrame()
+        devices.setObjectName('devices')
+        device_layout = QVBoxLayout(devices)
+        device_layout.setContentsMargins(1, 1, 1, 1)
+        device_layout.setSpacing(0)
+        self.input_row = DeviceRow('mic')
+        self.output_row = DeviceRow('headphones')
+        separator = QFrame()
+        separator.setObjectName('deviceLine')
+        separator.setFixedHeight(1)
+        device_layout.addWidget(self.input_row)
+        device_layout.addWidget(separator)
+        device_layout.addWidget(self.output_row)
+        for row in (self.input_row, self.output_row):
+            row.clicked.connect(lambda: self._open_settings('audio'))
+        body.addWidget(devices)
 
-        target_other: str | None = None
-        if sender_code == "zhen" and other_code != "zhen":
-            target_other = "zhen"
-        elif sender_code != "zhen" and other_code == "zhen":
-            # 离开 zhen：另一端给一个合理的默认（避免源==目标）
-            target_other = "en" if sender_code == "zh" else "zh"
+        actions = _row(spacing=12)
+        self.primary = _button(self._primary, 'primaryAction')
+        self.secondary = _button(self._secondary, 'secondaryAction')
+        for button, stretch in ((self.primary, 14), (self.secondary, 10)):
+            button.setFixedHeight(44)
+            actions.addWidget(button, stretch)
+        body.addLayout(actions)
+        body.addSpacing(1)
 
-        if target_other is not None:
-            other.blockSignals(True)
-            try:
-                self._select_combo_by_data(other, target_other, fallback=target_other)
-            finally:
-                other.blockSignals(False)
+        foot = QFrame()
+        foot.setObjectName('speechFooter')
+        foot.setFixedHeight(52)
+        footer = _row(foot)
+        footer.setContentsMargins(18, 0, 18, 0)
+        self.usage_btn = _button(self._open_usage)
+        self.cost = label('speechCost')
+        self.more = _button(self._more)
+        footer.addWidget(self.usage_btn)
+        footer.addStretch()
+        footer.addWidget(self.cost)
+        footer.addStretch()
+        footer.addWidget(self.more)
+        layout.addWidget(foot)
+        for shortcut, callback in (('Ctrl+,', self._open_settings), ('Ctrl+Q', self.close)):
+            action = QAction(self)
+            action.setShortcut(QKeySequence(shortcut))
+            action.triggered.connect(lambda checked=False, fn=callback: fn())
+            self.addAction(action)
 
-        is_bidi = self.src_lang.currentData() == "zhen"
-        self.arrow_label.setText("⇄" if is_bidi else "→")
-
-    # ── 设备列表 ──
-    def _refresh_device_lists(self) -> None:
-        """每颗物理设备一条；host API 选择对用户透明（按设备管理器视角呈现）。"""
-        previous_input = self.input_dev.currentData() if self.input_dev.count() else self.cfg.audio.input_device
-        previous_output = self.output_dev.currentData() or self.cfg.audio.output_device
-        previous_monitor = self.monitor_dev.currentData() or self.cfg.audio.monitor_device
-        self.input_dev.clear()
-        self.output_dev.clear()
-        self.monitor_dev.clear()
-        self.input_dev.addItem(self.i18n.t('ptt.default_input'), None)
-        for u in audio_devices.list_unique_devices("input"):
-            # tooltip 里带上选中的 host API，供调试时查看；正常 UI 干净
-            self.input_dev.addItem(u.name, u.name)
-            self.input_dev.setItemData(
-                self.input_dev.count() - 1,
-                f"{u.name}\n{self.i18n.t('device.tooltip.backend')}: {u.chosen_hostapi} · {int(u.default_samplerate)}Hz",
-                Qt.ItemDataRole.ToolTipRole,
-            )
-        local_names = []
-        for u in audio_devices.list_unique_devices("output"):
-            if is_virtual_device(u.name):
-                combo = self.output_dev
-            elif is_local_output(u.name):
-                combo = self.monitor_dev
-                local_names.append(u.name)
+    def _render(self):
+        tr, t = self._tr, self.i18n.t
+        colors = tokens(self._theme)
+        local = self._state == 'raw'
+        test = self._state == 'selfcheck'
+        idle = self._state == 'idle'
+        ready = has_credentials(self.cfg.credentials)
+        self.settings_btn.setText(t('action.settings'))
+        self.usage_btn.setText(t('action.usage'))
+        self.more.setText(tr('更多', 'More'))
+        for widget, name in ((self.settings_btn, 'settings'), (self.usage_btn, 'chart'), (self.more, 'more')):
+            widget.setIcon(icon(name, colors['text_muted']))
+        self.provider_btn.setText((tr('阿里千问', 'Qwen') if self.cfg.provider == 'qwen' else tr('豆包同传', 'Doubao')) + '  ›')
+        self.provider_btn.setToolTip(self.cfg.model)
+        for widget in (self.settings_btn, self.provider_btn, self.input_row, self.output_row):
+            widget.setEnabled(idle)
+        self.wave.theme = self._theme
+        self.wave.local = local
+        self.wave.labels = (tr('输入', 'Input'), tr('输出', 'Output'))
+        source = 'auto' if self.cfg.provider == 'qwen' else self.cfg.translation.source_language
+        target = self.cfg.translation.target_language
+        direction = t('config.lang.zhen') if target == 'zhen' else f"{t('config.lang.'+source)}    →    {t('config.lang.'+target)}"
+        self.wave.heading = tr('本地直通', 'Local passthrough') if local else (
+            tr('本地录音自检', 'Local mic test') if test else direction)
+        self.wave.update()
+        self.translate_hint.setText(tr('按住翻译', 'Hold to translate'))
+        self.raw_hint.setText(tr('按住说原声', 'Hold for passthrough'))
+        self.shortcuts.setToolTip(t('ptt.hotkeys'))
+        self.src_tag.setText(t('subtitle.source'))
+        self.tgt_tag.setText(t('subtitle.target'))
+        self.src_tag.setVisible(self.cfg.show_source)
+        self.src_view.setVisible(self.cfg.show_source)
+        self.src_tag.setFixedWidth(self.tgt_tag.sizeHint().width())
+        for view, size, tone, weight in ((self.src_view, 15, 'text_muted', 400),
+                                         (self.tgt_view, self.cfg.font_size, 'text', 600)):
+            view.setStyleSheet(f'color:{colors[tone]};font-size:{size}px;font-weight:{weight};border:none;background:transparent;')
+        self.src_view.setPlaceholderText(tr('等待发言…', 'Listening…'))
+        self.tgt_view.setPlaceholderText(tr('等待译文…', 'Waiting for translation…'))
+        if idle and self.cfg.hotkeys and sys.platform == 'win32':
+            self.pages.setCurrentWidget(self.shortcuts)
+        elif idle or local or test:
+            if test:
+                title = tr('请正常说话，录满 5 秒后自动回放', 'Speak for 5 seconds, then listen to the replay')
+                tip = tr('关麦后仅在耳机播放，不上传、不保存录音。', 'Headphones only. Nothing uploaded or saved.')
+            elif local:
+                title = tr('正在直通原声，不进行翻译', 'Sending your voice without translation')
+                tip = (tr('先松开右 Alt，再松开右 Ctrl 即可停止。', 'Release Right Alt before Right Ctrl to stop.')
+                       if self.press.mode == 'raw' else tr('点击「停止直通」结束。', 'Click Stop to finish.'))
             else:
-                continue
-            combo.addItem(u.name, u.name)
-            combo.setItemData(
-                combo.count() - 1,
-                f"{u.name}\n{self.i18n.t('device.tooltip.backend')}: {u.chosen_hostapi} · {int(u.default_samplerate)}Hz",
-                Qt.ItemDataRole.ToolTipRole,
-            )
-        if previous_input:
-            self._select_by_substring(self.input_dev, previous_input)
-        self.output_dev.setCurrentIndex(-1)
-        if previous_output:
-            self._select_by_substring(self.output_dev, previous_output)
-        # 刷新后耳机消失时，不把试听音频自动转发到别的设备。
-        monitor = previous_monitor or preferred_monitor(local_names)
-        self.monitor_dev.setCurrentIndex(self.monitor_dev.findData(monitor) if monitor else -1)
+                title = tr('手动发言', 'Manual controls')
+                tip = tr('全局快捷键未启用，请使用下方按钮。', 'Global shortcuts are off. Use the buttons below.')
+            self.note_icon.setPixmap(icon('headphones' if test else 'shield' if local else 'mic', colors['primary']).pixmap(20, 20))
+            self.note_title.setText(title)
+            self.note_tip.setText(tip)
+            self.pages.setCurrentWidget(self.note)
+        else:
+            self.pages.setCurrentWidget(self.captions)
+        self._show_devices()
+        if idle:
+            self._badge(tr('已就绪', 'Ready') if ready else tr('待配置', 'Setup'), 'ready' if ready else 'off')
+            main, alt, glyph = tr('开始翻译', 'Start translation'), tr('原声直通', 'Passthrough'), 'audio'
+        elif local:
+            self._badge(tr('原声中', 'Live voice'), 'raw')
+            main, alt, glyph = tr('停止直通', 'Stop passthrough'), tr('切换到翻译', 'Translate'), 'lang'
+        elif test:
+            self._badge(tr('录音中', 'Recording'), 'busy')
+            main, alt, glyph = t('ptt.selfcheck.cancel'), tr('音频设备', 'Audio devices'), 'headphones'
+        else:
+            self._badge(tr('翻译中', 'Translating'), 'busy')
+            main, alt, glyph = tr('停止翻译', 'Stop translation'), tr('查看统计', 'View usage'), 'chart'
+        self.primary.setObjectName('primaryAction' if idle else 'stopAction')
+        self.primary.setText(t('status.finishing') if self._stopping else main)
+        self.primary.setIcon(icon('mic' if idle else 'stop', '#ffffff'))
+        self.primary.setEnabled(not self._stopping)
+        _repolish(self.primary)
+        self.secondary.setText(alt)
+        self.secondary.setIcon(icon(glyph, colors['text']))
+        self.secondary.setEnabled(not self._stopping)
+        if self._stopping:
+            self._badge(t('status.finishing'), 'busy')
+        self._update_cost()
 
-    def _update_output_controls(self) -> None:
-        mode = self.output_mode.currentData()
-        editable = self.output_mode.isEnabled()
-        self.output_dev.setEnabled(editable and mode != 'local')
-        self.monitor_dev.setEnabled(editable and mode != 'meeting')
-        self.selfcheck_btn.setText(
-            self.i18n.t('ptt.selfcheck.cancel')
-            if self.press is not None and self.press.mode == 'selfcheck'
-            else self.i18n.t('ptt.selfcheck.record')
-        )
-        self.selfcheck_btn.setEnabled(
-            self.press is not None
-            and mode == 'local'
-            and (self.press.mode in ('idle', 'selfcheck'))
-            and self.run_task is None
-        )
+    def _show_devices(self):
+        a = self._audio
+        name = a.input_device or self.i18n.t('ptt.default_input')
+        virtual = a.output_device or self._tr('未选择虚拟麦', 'Select virtual mic')
+        monitor = a.monitor_device or self.i18n.t('config.pick_monitor')
+        output = {'local': monitor + self._tr(' · 仅本地试听', ' · Local only'), 'meeting': virtual,
+                  'both': f'{virtual} + {monitor}'}[a.output_mode]
+        self.input_row.describe(self.i18n.t('config.input_device'), name)
+        self.output_row.describe(self._tr('输出至', 'Output'), output)
 
-    def _output_error(self) -> str:
-        mode = self.output_mode.currentData()
-        if mode != 'local' and not is_virtual_device(self.output_dev.currentData() or ''):
+    def _badge(self, text, state):
+        self.badge.setText('●  ' + text)
+        if self.badge.property('state') != state:
+            self.badge.setProperty('state', state)
+            _repolish(self.badge)
+
+    def _notify(self, text: str, error=False):
+        self.feedback.setToolTip(text)
+        self.feedback.setText(self.feedback.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, self.width() - 150))
+        self.feedback.setProperty('error', error)
+        _repolish(self.feedback)
+        if error:
+            self._badge(self.i18n.t('status.error'), 'error')
+
+    def _error(self, message: str):
+        self._notify(message, True)
+
+    def _update_cost(self):
+        if self._state == 'idle':
+            today = date.today()
+            if self._day != today:
+                self._today = self.ledger.summary('today')
+                self._day = today
+            text = self._tr('今日约', 'Today ≈') + f"  ¥{self._today['cost']:.4f}"
+            if self._today['unknown_runs']:
+                text += ' *'
+                self.cost.setToolTip(self._tr('不含用量未知的记录', 'Excludes runs with missing usage'))
+            else:
+                self.cost.setToolTip('')
+        elif self._state in ('raw', 'selfcheck'):
+            text = self._tr('本地处理 · 免费', 'Local · Free')
+        else:
+            run = self.orchestrator if self.run_task is not None else self.press
+            text = self._tr('本次约', 'This run ≈') + f'  ¥{run.current_cost():.4f}'
+        self.cost.setText(text)
+
+    def _begin(self, state: str, audio: AudioConfig):
+        self._state = state
+        self._audio = audio
+        self._started = monotonic()
+        self._notify('')
+        self.cost.setToolTip('')
+        self.wave.reset()
+        self._clear_subtitles()
+        self._render()
+
+    def _finished(self, stats, error=''):
+        previous = self._state
+        self._state = 'idle'
+        self._day = None
+        self._audio = self.cfg.audio
+        self.wave.reset()
+        self._stopping = False
+        self._render()
+        if error:
+            self._error(error)
+        elif previous == 'selfcheck':
+            self._notify(stats.summary(self.i18n.lang))
+        elif stats.quiet or (previous == 'translation' and not stats.decoded_seconds):
+            self._notify(stats.summary(self.i18n.lang))
+        else:
+            self._notify('')
+        if self._usage_dialog is not None and self._usage_dialog.isVisible():
+            self._usage_dialog.refresh()
+        after, self._after_stop = self._after_stop, None
+        if after and not error and not self._quitting and QApplication.activeModalWidget() is None:
+            after()
+
+    def _tick(self):
+        """Poll even during modal/continuous runs to consume held shortcut edges safely."""
+        if self._quitting:
+            return
+        key = platform_shortcuts.get_mode()
+        enabled = (self.cfg.hotkeys and self.run_task is None and self.press.mode != 'selfcheck'
+                   and self._settings is None and QApplication.activeModalWidget() is None
+                   and QApplication.activePopupWidget() is None)
+        if key and enabled and self.press.mode == 'idle':
+            reason = self._output_error(self.cfg.audio)
+            if key == 'translate' and not has_credentials(self.cfg.credentials):
+                reason = self.i18n.t('dialog.error.no_credentials')
+            if reason:
+                if not self._last_key:
+                    self._error(reason)
+                enabled = False
+        self._last_key = key
+        self.press.key(key == 'translate', key == 'raw', self.cfg, enabled=enabled)
+        if self._state == 'idle' and self.press.mode in ('raw', 'hold'):
+            self._begin('raw' if self.press.mode == 'raw' else 'translation', self.cfg.audio)
+        self.press.poll(self.bus.emit_event)
+        if self.run_task is None:
+            if self.press.mode == 'idle' and self._state != 'idle':
+                self._finished(self.press.stats, self.press.error)
+                return
+            if self.press.mode == 'finishing' and not self._stopping:
+                self._stopping = True
+                self._render()
+        if self._state == 'idle':
+            if self._day != date.today():
+                self._update_cost()
+            return
+        stats = self.orchestrator.stats if self.run_task is not None else self.press.stats
+        seconds = int(monotonic() - self._started)
+        if self._state == 'selfcheck':
+            elapsed = f'00:0{min(5, int(stats.recorded_seconds))} / 00:05'
+            if stats.stage == 'replay' and not self._stopping:
+                self._badge(self._tr('回放中', 'Replay'), 'busy')
+                self.note_title.setText(self._tr('已关闭麦克风，正在回放', 'Mic closed · replaying'))
+        else:
+            elapsed = f'{seconds // 60:02d}:{seconds % 60:02d}'
+        self.wave.sample(stats.input_level, stats.output_level, elapsed)
+        self.wave.setToolTip(stats.summary(self.i18n.lang))
+        if self._state == 'translation' and not self._stopping:
+            connecting = stats.stage in ('opening', 'connecting')
+            self._badge(self.i18n.t('status.connecting') if connecting else self._tr('翻译中', 'Translating'), 'busy')
+        self._update_cost()
+
+    def _output_error(self, audio: AudioConfig):
+        if audio.output_mode != 'local' and not is_virtual_device(audio.output_device or ''):
             return self.i18n.t('ptt.select_output')
-        monitor = self.monitor_dev.currentData()
-        if mode != 'meeting' and (not monitor or not is_local_output(monitor)):
+        if audio.output_mode != 'meeting' and not is_local_output(audio.monitor_device or ''):
             return self.i18n.t('ptt.select_monitor')
         return ''
 
-    def _on_selfcheck(self) -> None:
-        """本地录音自检：只允许在本地试听模式，既不需要密钥也不需要虚拟麦。"""
-        if self.press is None:
-            return
-        if self.press.mode == 'selfcheck':
-            self.press.stop()
-            # 松开快捷键前不重新触发翻译，避免点击按钮时误开麦。
-            self._last_key = platform_shortcuts.get_mode()
-            self._update_output_controls()
-            return
-        if self.press.mode != 'idle' or self.run_task is not None:
-            return
-        if self.output_mode.currentData() != 'local':
-            self.status_bar.showMessage(self.i18n.t('ptt.selfcheck.local_only'), 5000)
-            return
-        if output_error := self._output_error():
-            self.status_bar.showMessage(output_error, 5000)
-            return
-        self._pull_config()
-        self.press.selfcheck(self.cfg)
-        self._press_status = None
-        self._set_running_state(True)
-
-    @staticmethod
-    def _select_by_substring(combo: QComboBox, hint: str) -> None:
-        h = hint.lower()
-        for i in range(combo.count()):
-            name = (combo.itemData(i) or combo.itemText(i)).lower()
-            if h in name:
-                combo.setCurrentIndex(i)
-                return
-
-    # ── 启停 ──
-    def _pull_config(self) -> None:
-        # 子 config 是 frozen，用 replace 整体换
-        self.cfg.translation = replace(
-            self.cfg.translation,
-            source_language=self.src_lang.currentData(),
-            target_language=self.tgt_lang.currentData(),
-        )
-        self.cfg.audio = replace(
-            self.cfg.audio, input_device=self.input_dev.currentData(),
-            output_device=self.output_dev.currentData(), output_mode=self.output_mode.currentData(),
-            monitor_device=self.monitor_dev.currentData(),
-        )
-
-    def _tick_press(self) -> None:
-        """按键全局有效，但对话框、连续模式、收尾期间不允许新开麦。"""
-        press = self.press
-        if press is None or self._quitting:
-            return
-        mode = platform_shortcuts.get_mode()
-        enabled = (self.hotkeys.isChecked() and self.run_task is None and press.mode != 'selfcheck'
-                   and QApplication.activeModalWidget() is None)
-        output_error = self._output_error() if mode and enabled else ''
-        if mode and not self._last_key and enabled and press.mode == 'idle':
-            if mode == 'translate' and not has_credentials(self.cfg.credentials):
-                self.status_bar.showMessage(self.i18n.t('dialog.error.no_credentials'), 5000)
-            elif output_error:
-                self.status_bar.showMessage(output_error, 5000)
-            else:
-                self._pull_config()
-                press.output_device = self.cfg.audio.output_device
-        self._last_key = mode
-        press.key(mode == 'translate', mode == 'raw', self.cfg,
-                  enabled=enabled and not output_error)
-        press.poll(self.bus.emit_event)
-        if self.run_task is not None:
-            return
-        status = (press.mode, press.message)
-        if status == self._press_status:
-            return
-        self._press_status = status
-        self._set_running_state(press.mode != 'idle')
-        self.stop_btn.setEnabled(press.mode in ('hold', 'raw', 'selfcheck'))
-        if press.error:
-            self.bus.error.emit(press.error)
-            self.bus.status.emit('error', '')
-        elif press.mode == 'idle':
-            self.bus.status.emit('idle', '')
-        elif press.mode == 'finishing':
-            self.bus.status.emit('finishing', '')
+    def _primary(self):
+        if self._state == 'idle':
+            self._start_translation()
         else:
-            self.bus.status.emit(press.mode, '')
-        self._update_output_controls()
+            self._stop()
 
-    def _on_start(self) -> None:
-        if self.run_task is not None or (self.press is not None and self.press.mode != 'idle'):
+    def _secondary(self):
+        if self._state == 'idle':
+            if reason := self._output_error(self.cfg.audio):
+                self._error(reason)
+                self._open_settings('audio')
+                return
+            self.press.start(self.cfg, 'passthrough')
+            self._begin('raw', self.cfg.audio)
+        elif self._state == 'translation':
+            self._open_usage()
+        else:
+            # Only an explicit button click may start translation after local mode ends.
+            self._after_stop = self._start_translation if self._state == 'raw' else lambda: self._open_settings('audio')
+            self._stop()
+
+    def _stop(self):
+        self._stopping = True
+        if self.run_task is not None:
+            self.orchestrator.stop()
+        else:
+            self.press.stop()
+        self._render()
+
+    def _selfcheck(self, draft: AppConfig):
+        if self._state != 'idle' or self._quitting:
+            return
+        audio = replace(draft.audio, output_mode='local', output_device=None)
+        if reason := self._output_error(audio):
+            self._error(reason)
+            return
+        self.press.selfcheck(AppConfig(Credentials(), audio=audio))
+        self._begin('selfcheck', audio)
+
+    def _start_translation(self):
+        if self._quitting or self.run_task is not None or self.press.mode != 'idle':
             return
         if not has_credentials(self.cfg.credentials):
-            QMessageBox.warning(
-                self, self.i18n.t("dialog.error.title"),
-                self.i18n.t("dialog.error.no_credentials"),
-            )
+            self._error(self.i18n.t('dialog.error.no_credentials'))
             self._open_settings()
             return
-        if output_error := self._output_error():
-            self.status_bar.showMessage(output_error, 5000)
+        if reason := self._output_error(self.cfg.audio):
+            self._error(reason)
+            self._open_settings('audio')
             return
-        self._pull_config()
-
-        self.orchestrator = Orchestrator(self.cfg, event_bus=self.bus)
-        self._set_running_state(True)
-        self._sentence_count = 0
-        self._audio_bytes = 0
-        self.bus.status.emit("connecting", self.i18n.t("status.connecting"))
-
         try:
             loop = asyncio.get_running_loop()
-        except RuntimeError:
-            # qasync 未启动 / loop 不在当前线程：直接报错而非静默
-            logger.error("no running event loop; qasync not initialized?")
-            self.bus.error.emit("event loop not available")
-            self._set_running_state(False)
+            self.orchestrator = Orchestrator(self.cfg, event_bus=self.bus)
+        except (RuntimeError, ValueError) as exc:
+            self._error(safe_error_message(exc))
             return
+        self._orch_started_at = datetime.now().astimezone().isoformat(timespec='seconds')
         self.run_task = loop.create_task(self._run_orch())
+        self._begin('translation', self.cfg.audio)
 
-    async def _run_orch(self) -> None:
+    async def _run_orch(self):
+        run = self.orchestrator
+        error = ''
         try:
-            await self.orchestrator.run()
-            self.bus.status.emit("stopped", self.i18n.t("status.stopped"))
-        except Exception as e:
-            logger.exception("orchestrator crash")
-            self.bus.error.emit(repr(e))
-            self.bus.status.emit("error", self.i18n.t("status.error"))
+            await run.run()
+        except asyncio.CancelledError:
+            error = 'Cancelled'
+            raise
+        except Exception as exc:
+            logger.exception('Continuous translation failed')
+            error = safe_error_message(exc) or 'Translation failed'
         finally:
             self.run_task = None
-            self._set_running_state(False)
+            self.orchestrator = None
+            cfg, stats = run.cfg, run.stats
+            status = 'success' if stats.decoded_seconds else ('no_output' if stats.sent else 'error')
+            if error:
+                status = 'cancelled' if error == 'Cancelled' else 'error'
+            self.ledger.record(new_record(
+                mode='translation', status=status, started_at=self._orch_started_at, error=error,
+                provider=cfg.provider, model=cfg.model, direction=cfg.direction, first_audio_ms=stats.first_audio_ms,
+                region=cfg.credentials.region if cfg.provider == 'qwen' else '',
+                tokens=run.tokens, cost=run.cost, estimated_cost=run.estimated_cost, reported=bool(run.reports),
+                recorded_seconds=stats.recorded_seconds, output_seconds=stats.decoded_seconds,
+                sent_bytes=stats.sent, received_bytes=stats.received,
+                input_device=cfg.audio.input_device or '',
+                output_device=(cfg.audio.monitor_device if cfg.audio.output_mode == 'local' else cfg.audio.output_device) or '',
+            ))
+            if not self._quitting:
+                self._finished(stats, error)
 
-    def _on_stop(self) -> None:
-        if self.press is not None and self.press.mode != 'idle':
-            self.press.stop()
-        elif self.orchestrator is not None:
-            self.orchestrator.stop()
-
-    def _set_running_state(self, running: bool) -> None:
-        self.start_btn.setEnabled(not running)
-        self.stop_btn.setEnabled(running)
-        for w in (self.src_lang, self.tgt_lang, self.input_dev, self.output_mode,
-                  self.refresh_btn, self.settings_btn):
-            w.setEnabled(not running)
-        self._update_output_controls()
-        # 菜单 File → Settings 也跟随禁用，避免运行中改 cfg 让用户误以为生效
-        # （cfg 已 snapshot 给 orchestrator，本会话不会受影响，下次启动才生效）
-        if hasattr(self, "act_settings"):
-            self.act_settings.setEnabled(not running)
-
-    # ── Bus 回调 ──
-    def _count_sentence(self, text: str, is_definite: bool) -> None:
-        if is_definite and text.strip():
-            self._sentence_count += 1
-
-    def _on_audio(self, n: int) -> None:
-        self._audio_bytes += n
-
-    def _on_error(self, msg: str) -> None:
-        self.status_bar.showMessage(f"{self.i18n.t('status.error')}: {msg}", 8000)
-
-    def _on_status(self, key: str, msg: str) -> None:
-        state_map = {
-            "idle": "idle", "stopped": "idle",
-            "running": "running", "hold": "running", "raw": "running",
-            "error": "error",
-            "connecting": "busy", "opening_audio": "busy",
-            "audio_ready": "busy", "session_starting": "busy",
-        }
-        state = state_map.get(key, "busy")
-        display = msg or self.i18n.t(f"status.{key}")
-        self.status_badge.set_state(state, display)
-        # 同时记下原始 key，给 _apply_translations 切语言时反查 i18n 用
-        self.status_badge.setProperty("status_key", key)
-
-    def _tick_metrics(self) -> None:
-        current = self.press if self.press is not None and self.run_task is None else self.orchestrator
-        stats = current.stats if current else None
-        self.audio_meter.set_level(stats.input_level if stats else 0.0)
-        self.output_meter.set_level(stats.output_level if stats else 0.0)
-        self.diagnostics.setText(stats.summary(self.i18n.lang) if stats else '')
-        kb = self._audio_bytes / 1024
-        if self.press is not None and self.run_task is None:
-            tokens = self.press.tokens
-            self.metric_label.setText(self.i18n.t('ptt.usage',
-                raw=f'{self.press.raw_seconds:.1f}', sent=f'{self.press.seconds_in:.1f}',
-                played=f'{self.press.seconds_out:.1f}', cost=f'{self.press.cost:.5f}',
-                tokens=f'{tokens.input_audio:g}/{tokens.output_text:g}/{tokens.output_audio:g}'
-                if self.press.reports else '—', missing=self.press.unreported))
+    def _open_settings(self, tab='providers'):
+        if self._quitting or self._state != 'idle' or self._settings is not None:
             return
-        self.metric_label.setText(
-            f"{self.i18n.t('stats.audio_received')}: {kb:.1f} KB · "
-            f"{self._sentence_count} {self.i18n.t('stats.sentences')}"
-        )
+        dialog = SettingsDialog(self.cfg, self.i18n, self)
+        dialog.set_tab(tab)
+        dialog.settings_saved.connect(self._settings_saved)
+        dialog.selfcheck_requested.connect(self._selfcheck)
+        dialog.usage_requested.connect(self._open_usage)
+        dialog.finished.connect(self._settings_closed)
+        self._settings = dialog
+        dialog.open()  # do not run a nested event loop while qasync is probing credentials
 
-    # ── 菜单 actions ──
-    def _open_settings(self) -> None:
-        dlg = SettingsDialog(self.cfg, self.i18n, self)
-        dlg.settings_saved.connect(self._on_settings_saved)
-        dlg.exec()
+    def _settings_closed(self, result):
+        self._settings.deleteLater()
+        self._settings = None
 
-    def _on_settings_saved(self) -> None:
-        self.status_bar.showMessage(self.i18n.t("settings.saved"), 3000)
+    def _settings_saved(self):
+        self._audio = self.cfg.audio
+        self.press.prepare(self.cfg, self.cfg.warm)
+        self._clear_subtitles()
+        self._notify('')
+        self._render()
 
-    def _set_theme(self, theme: ThemeName) -> None:
+    def _open_usage(self):
+        if self._usage_dialog is None:
+            self._usage_dialog = UsageDialog(self.ledger, self.i18n, self)
+        self._usage_dialog.refresh()
+        self._usage_dialog.show()
+        self._usage_dialog.raise_()
+        self._usage_dialog.activateWindow()
+
+    def _clear_subtitles(self):
+        self.src_view.clear()
+        self.tgt_view.clear()
+
+    def _more(self):
+        t = self.i18n.t
+        menu = QMenu(self)
+        settings = menu.addAction(t('settings.tab.advanced'), lambda: self._open_settings('advanced'))
+        settings.setEnabled(self._state == 'idle')
+        if self._state == 'idle' and not self.tgt_view.document().isEmpty():
+            show = self.pages.currentWidget() is not self.captions
+            text = self._tr('查看上次字幕', 'Show last subtitles') if show else self._tr('返回待机', 'Back to idle')
+            menu.addAction(text, lambda: self.pages.setCurrentWidget(self.captions) if show else self._render())
+        menu.addAction(t('action.clear_subtitles'), self._clear_subtitles)
+        language = menu.addMenu(t('menu.lang'))
+        for code in ('zh', 'en'):
+            language.addAction(t('menu.lang.' + code), lambda checked=False, c=code: self.i18n.set_language(c))
+        other = 'dark' if self._theme == 'light' else 'light'
+        menu.addAction(t('menu.view.theme.' + other), lambda: self._set_theme(other))
+        menu.addSeparator()
+        menu.addAction(t('menu.help.docs'), lambda: QDesktopServices.openUrl(QUrl('https://github.com/mkuiwu/Doppelvoice-cross-platform')))
+        menu.addAction(t('menu.help.about'), self._about)
+        menu.addSeparator()
+        menu.addAction(t('action.restart'), lambda: self._exit(True))
+        menu.addAction(t('menu.file.exit'), self.close)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.more.mapToGlobal(self.more.rect().topLeft()))
+
+    def _set_theme(self, theme: ThemeName):
         self._theme = theme
-        from PySide6.QtWidgets import QApplication
-        app = QApplication.instance()
-        if app is not None:
-            app.setStyleSheet(stylesheet(theme))
+        QApplication.instance().setStyleSheet(stylesheet(theme))
+        self._render()
 
-    def _show_about(self) -> None:
+    def _about(self):
         from doppelvoice import __version__
-        QMessageBox.about(
-            self,
-            self.i18n.t("dialog.about.title"),
-            self.i18n.t("dialog.about.body", version=__version__),
-        )
+        QMessageBox.about(self, self.i18n.t('dialog.about.title'),
+                          self.i18n.t('dialog.about.body', version=__version__))
 
-    def _clear_subtitles(self) -> None:
-        self.src_view.clear_all()
-        self.tgt_view.clear_all()
-        self._sentence_count = 0
-        self._audio_bytes = 0
-
-    # ── 关闭 ──
     def closeEvent(self, event):  # noqa: N802
-        # 已经在退出过程中：直接接受第二次的 close 事件，不再弹确认框
-        if self._quitting:
+        if self._exit_ready:
             event.accept()
             return
-        if self.run_task is not None:
-            ret = QMessageBox.question(
-                self, self.i18n.t("app.title"), self.i18n.t("dialog.confirm_quit"),
+        event.ignore()
+        QTimer.singleShot(0, lambda: self._exit(False))
+
+    def _exit(self, restart):
+        if self._quitting:
+            return
+        if self._state != 'idle':
+            answer = QMessageBox.question(
+                self, self.i18n.t('app.title'),
+                self._tr('将停止当前运行，确定继续吗？', 'This stops the current session. Continue?'),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
-            if ret != QMessageBox.StandardButton.Yes:
-                event.ignore()
+            if answer != QMessageBox.StandardButton.Yes:
                 return
-        self._metrics_timer.stop()
-        self._press_timer.stop()
-        if self.press is not None:
-            self.press.close()
+        self._quitting = True
+        self._restart = restart
+        self._timer.stop()
+        self.press.stop()
         if self.orchestrator is not None:
             self.orchestrator.stop()
-        if self.run_task is not None and not self.run_task.done():
-            self._quitting = True
-            event.ignore()
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                # 极端情况：loop 已经关；直接强退
-                event.accept()
-                return
-            loop.create_task(self._graceful_quit())
+            self.run_task.get_loop().create_task(self._graceful_quit(self.run_task))
         else:
-            event.accept()
+            self._quit()
 
-    async def _graceful_quit(self) -> None:
-        if self.run_task is not None:
+    async def _graceful_quit(self, task):
+        try:
+            await asyncio.wait_for(task, timeout=5)
+        except (Exception, asyncio.CancelledError):
+            logger.warning('Continuous translation did not finish cleanly during shutdown')
+        self._quit()
+
+    def _quit(self):
+        self.press.close()
+        if self._restart:
             try:
-                await asyncio.wait_for(self.run_task, timeout=5.0)
-            except asyncio.TimeoutError:
-                self.run_task.cancel()
-                try:
-                    await asyncio.wait_for(self.run_task, timeout=3.0)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
-                    pass
-            except Exception:
-                pass
-        from PySide6.QtWidgets import QApplication
-        app = QApplication.instance()
-        if app is not None:
-            app.quit()
+                restart_application()
+            except OSError as exc:
+                QMessageBox.warning(self, self.i18n.t('status.error'), safe_error_message(exc))
+        self._exit_ready = True
+        QApplication.instance().quit()

@@ -27,7 +27,7 @@ def rig(monkeypatch):
     monkeypatch.setattr(ptt.sd, "RawOutputStream", open_output)
     client = SimpleNamespace(connect=AsyncMock(), start_session=AsyncMock(), send_audio=AsyncMock(),
                              finish_session=AsyncMock(), close=AsyncMock())
-    monkeypatch.setattr(ptt, "DoubaoClient", lambda cfg: client)
+    monkeypatch.setattr(ptt, "create_client", lambda cfg: client)
     cfg = AppConfig(Credentials("test", "test"), audio=AudioConfig(output_device=cable.name))
     events = []
     released = asyncio.Event()
@@ -85,6 +85,7 @@ def test_release_during_connection_keeps_first_and_last_frame_and_plays_tail(rig
     assert rig.open_output.call_args.kwargs["channels"] == 2
     assert output == b"\x03\x00\x03\x00" * 480
     assert stats.sent == 3200 and stats.received == 3
+    assert stats.first_audio_ms is not None and stats.decoded_seconds == pytest.approx(.01)
     assert stats.recorded_seconds == pytest.approx(.1)
     assert stats.peak_input > 0 and stats.peak_output > 0
     rig.client.finish_session.assert_awaited_once()
@@ -96,6 +97,29 @@ def test_release_without_frames_skips_connection(rig):
     assert asyncio.run(ptt.run_press(rig.cfg, rig.released, lambda ev: rig.released.set())) == (0, 0)
     rig.client.connect.assert_not_awaited()
     rig.input_stream.close.assert_called_once()
+
+
+def test_qwen_ptt_skips_doubao_pool_and_plays_24k_pcm(rig):
+    rig.cfg.credentials = Credentials(provider='qwen', api_key='fake', workspace='ws-demo')
+    rig.client.start_session.side_effect = rig.released.set
+    finished = asyncio.Event()
+    rig.client.finish_session.side_effect = finished.set
+    output = bytearray(480 * 4)
+
+    async def responses():
+        await finished.wait()
+        yield TranslationEvent('audio', audio=b'\x40\x10' * 240)
+        callback = rig.open_output.call_args.kwargs['callback']
+        asyncio.get_running_loop().call_later(.01, callback, output, 480, None, None)
+        yield TranslationEvent('session_finished')
+
+    rig.client.iter_events = responses
+    pool = Mock()
+    durations = asyncio.run(ptt.run_press(rig.cfg, rig.released, rig.observe, warm=pool))
+    assert durations == pytest.approx((.02, .01)) and any(output)
+    pool.start.assert_not_called()
+    pool.keep.assert_not_called()
+    rig.client.close.assert_awaited_once()
 
 
 def test_release_during_device_startup_does_not_open_mic(rig):

@@ -2,7 +2,7 @@
 
 启动流程：
 1. 加载配置（无密钥也能使用本地原声）
-2. 应用深色主题
+2. 应用浅色主题
 3. 创建主窗口
 4. 开始发言前再按输出模式检查设备，单独试听不依赖虚拟声卡
 """
@@ -15,7 +15,7 @@ import qasync
 from loguru import logger
 from PySide6.QtWidgets import QApplication
 
-from doppelvoice.config import AppConfig, Credentials
+from doppelvoice.config import AppConfig
 from doppelvoice.gui.i18n import i18n
 from doppelvoice.gui.main_window import MainWindow
 from doppelvoice.gui.theme import stylesheet
@@ -23,11 +23,8 @@ from doppelvoice.utils.log import setup_logging
 
 
 def _load_or_dummy_config() -> AppConfig:
-    """优先从 .env 加载；密钥缺失时返回占位 cfg，让用户在 GUI 里填。"""
-    try:
-        return AppConfig.load()
-    except RuntimeError:
-        return AppConfig.load(credentials=Credentials())
+    """允许无密钥启动，让用户在设置中选择并配置服务商。"""
+    return AppConfig.load(allow_missing=True)
 
 
 def main() -> int:
@@ -41,7 +38,7 @@ def main() -> int:
     loop = qasync.QEventLoop(app)
     asyncio.set_event_loop(loop)
 
-    theme = "dark"
+    theme = "light"
     app.setStyleSheet(stylesheet(theme))
 
     win = MainWindow(cfg, i18n, theme=theme)

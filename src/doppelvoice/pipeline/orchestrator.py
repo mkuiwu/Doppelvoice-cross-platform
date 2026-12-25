@@ -15,10 +15,14 @@ from loguru import logger
 
 from doppelvoice.audio.capture import MicCapture
 from doppelvoice.audio.diagnostics import AudioStats
+from doppelvoice.audio.debug_output import translated_wav
 from doppelvoice.audio.opus_decoder import OggOpusDecoder
 from doppelvoice.audio.playback import RoutedPlayback, VirtualMicPlayback
 from doppelvoice.pipeline.ptt import _devices
-from doppelvoice.engine.doubao import DoubaoClient, TranslationEvent
+from doppelvoice.engine.base import TranslationClient, TranslationEvent
+from doppelvoice.engine.factory import create_client, session_config
+from doppelvoice.engine.pricing import estimate, price
+from doppelvoice.engine.usage import TokenUsage
 from doppelvoice.config import AppConfig
 
 Playback = RoutedPlayback | VirtualMicPlayback
@@ -79,8 +83,12 @@ class Orchestrator:
     def __init__(self, cfg: AppConfig, event_bus: Optional[EventBus] = None):
         # 关键：拍快照。子 config (audio/translation/network) 是 frozen 的，
         # GUI 后续 `cfg.audio = replace(..)` 不会影响我们这份会话。
-        self.cfg = cfg.snapshot()
+        self.cfg = session_config(cfg)
         self.stats = AudioStats(stage='opening')
+        self.tokens = TokenUsage()
+        self.reports = 0
+        self.estimated_cost = 0.0
+        self._billing_start = None
         self.cfg.audio = replace(self.cfg.audio, stats=self.stats)
         self.event_bus = event_bus
         self._stop = asyncio.Event()
@@ -91,6 +99,20 @@ class Orchestrator:
         # 重连计数：在 SessionStarted 后重置（不是 _one_session 完整跑完才重置），
         # 这样短抖动反复断网时不会指数累积到 30s 黑屏。Receiver loop 会调用 _on_session_started。
         self._reset_attempt: bool = False
+
+    @property
+    def cost(self) -> float:
+        return price(self.cfg.provider, self.cfg.credentials.region, self.tokens) + self.estimated_cost
+
+    def current_cost(self) -> float:
+        if self._billing_start is None:
+            return self.cost
+        sent, decoded, reports = self._billing_start
+        if reports != self.reports:
+            return self.cost
+        return self.cost + estimate(self.cfg.provider, self.cfg.credentials.region,
+                                    (self.stats.sent - sent) / (2 * self.cfg.audio.input_sample_rate),
+                                    self.stats.decoded_seconds - decoded)
 
     def stop(self) -> None:
         """线程安全：供 GUI / 外部代码触发优雅停机。"""
@@ -144,10 +166,11 @@ class Orchestrator:
                 try:
                     await self._one_session(capture_q, playback)
                     attempt = 0  # 成功完整跑完重置退避
-                except _FatalRemote as e:
-                    logger.error(f"致命错误，不重连：{e}")
-                    break
+                except (_FatalRemote, ValueError) as e:
+                    raise RuntimeError(str(e)) from e
                 except Exception as e:
+                    if self._stop.is_set():
+                        raise
                     if self._reset_attempt:
                         # SessionStarted 已发生过 → 这次断的是稳定会话，按"新一轮"算
                         attempt = 1
@@ -155,7 +178,7 @@ class Orchestrator:
                         attempt += 1
                     if self.cfg.network.reconnect_max_retries and attempt > self.cfg.network.reconnect_max_retries:
                         logger.error(f"超过最大重连次数 {self.cfg.network.reconnect_max_retries}，退出")
-                        break
+                        raise
                     delay = min(
                         self.cfg.network.reconnect_base_s * (2 ** (attempt - 1)),
                         self.cfg.network.reconnect_max_s,
@@ -180,9 +203,11 @@ class Orchestrator:
         _drain_queue(capture_q)
         playback.flush()
 
-        client = DoubaoClient(self.cfg)
+        client = create_client(self.cfg)
+        tasks = []
+        self._billing_start = (self.stats.sent, self.stats.decoded_seconds, self.reports)
         try:
-            self._emit_status("ws_connecting", "连接豆包服务…")
+            self._emit_status("ws_connecting", "连接翻译服务…")
             self.stats.stage = 'connecting'
             await client.connect()
             self._emit_status("session_starting", "建立会话…")
@@ -193,14 +218,26 @@ class Orchestrator:
             self._reset_attempt = True
             self._emit_status("running", "运行中")
 
+            async def finish_input():
+                await self._stop.wait()
+                if self.capture is not None:
+                    await self.capture.finish()
+                await capture_q.put(b'')
+
             sender = asyncio.create_task(self._sender_loop(client, capture_q), name="sender")
             receiver = asyncio.create_task(self._receiver_loop(client, playback), name="receiver")
-            stopper = asyncio.create_task(self._stop.wait(), name="stopper")
+            stopper = asyncio.create_task(finish_input(), name="stopper")
+            tasks = [sender, receiver, stopper]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
 
-            done, pending = await asyncio.wait(
-                {sender, receiver, stopper},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            # Stop capture, send the queued tail, then receive final audio AND usage.
+            if self._stop.is_set() and not receiver.done():
+                await asyncio.wait_for(stopper, 5)
+                await asyncio.wait_for(sender, 5)
+                await asyncio.wait_for(client.finish_session(), 5)
+                await asyncio.wait_for(receiver, 15)
+                await playback.drain()
+                return
 
             # 竞争处理：sender 先失败时，服务端的 SessionFailed/SessionCanceled/error
             # 可能还在接收缓冲里没被读取。给 receiver 一个短窗口读完终态帧再取消，
@@ -213,37 +250,38 @@ class Orchestrator:
                 except Exception:
                     pass  # receiver 抛异常不在这层处理，交给后面统一 raise
 
-            # 取消剩余 task 并收尾
-            for t in (sender, receiver, stopper):
-                if not t.done():
-                    t.cancel()
-            results = await asyncio.gather(sender, receiver, stopper, return_exceptions=True)
-
-            # 优先抛 receiver 的异常（服务端 fatal 经这里），其次 sender
-            for task, res in zip((receiver, sender), (results[1], results[0])):
-                if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
-                    raise res
-
-            await client.finish_session()
+            for task in (receiver, sender, stopper):
+                if task.done():
+                    task.result()
+            await playback.drain()
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            # A reconnect starts a new billing session; estimate only missing sessions.
+            self.estimated_cost += self.current_cost() - self.cost
+            self._billing_start = None
             await client.close()
 
-    async def _sender_loop(self, client: DoubaoClient, capture_q: asyncio.Queue[bytes]) -> None:
-        """发送音频：有数据发数据，无数据定时发送静音帧维持会话。"""
+    async def _sender_loop(self, client: TranslationClient, capture_q: asyncio.Queue[bytes]) -> None:
+        """Only Doubao uses silence keepalives; b'' marks the end of captured audio."""
         chunk_samples = int(self.cfg.audio.input_sample_rate * self.cfg.audio.chunk_ms / 1000)
         silence = b"\x00\x00" * chunk_samples
         keepalive_s = self.cfg.audio.keepalive_ms / 1000
-        while not self._stop.is_set():
+        while True:
             try:
                 chunk = await asyncio.wait_for(capture_q.get(), timeout=keepalive_s)
-                await client.send_audio(chunk)
-                self.stats.sent += len(chunk)
             except asyncio.TimeoutError:
-                # 没采到音频：发静音保活，避免服务端超时
-                await client.send_audio(silence)
-                self.stats.sent += len(silence)
+                if self.cfg.provider != 'doubao' or self._stop.is_set():
+                    continue
+                chunk = silence
+            if not chunk:
+                return
+            self.stats.mark_send()
+            await client.send_audio(chunk)
+            self.stats.sent += len(chunk)
 
-    async def _receiver_loop(self, client: DoubaoClient, playback: Playback) -> None:
+    async def _receiver_loop(self, client: TranslationClient, playback: Playback) -> None:
         """收事件主循环。具体每种事件分发给 _handle_* 协助函数，避免一个 80+ 行
         多重嵌套的 if/elif 大锅。"""
         ctx = _ReceiverContext(
@@ -254,16 +292,20 @@ class Orchestrator:
                 if self.cfg.dump_audio_to_disk else None
             ),
         )
-        logger.info(
-            f"receiver pipeline: opus → decoder(target {ctx.playback_sr}Hz) → "
-            f"playback device {ctx.playback_sr}Hz"
-        )
+        logger.info('Receiver: {} {} -> {} Hz', self.cfg.provider, self.cfg.audio.output_format, ctx.playback_sr)
 
+        # Opus already saves each received sentence on explicit opt-in.
+        with translated_wav(self.cfg, self.cfg.audio.output_sample_rate) as save:
+            await self._receive_events(client, playback, ctx, save)
+
+    async def _receive_events(self, client, playback, ctx, save):
         async for ev in client.iter_events():
             kind = ev.kind
             if kind == "audio" and ev.audio:
                 self.stats.received += len(ev.audio)
                 self._handle_audio(ev, ctx, playback)
+                if ctx.decoder is None:
+                    save(ev.audio)
             elif kind in ("sentence_start", "sentence_end", "tts_ended"):
                 self._handle_sentence(ev, ctx, playback)
             elif kind in ("target_text", "source_text"):
@@ -271,10 +313,15 @@ class Orchestrator:
             elif kind == "error":
                 self._handle_error(ev)  # 抛 _FatalRemote / RuntimeError
             elif kind == "session_finished":
+                if ctx.decoder and ctx.decoder.has_data():
+                    self._drain_sentence(ctx, playback, suffix='_end')
                 logger.info("会话结束")
                 return
             elif kind == "usage":
-                logger.info(f"计费: {ev.message}")
+                if ev.usage is not None:
+                    self.tokens = self.tokens + ev.usage
+                    self.reports += 1
+        raise ConnectionError('翻译服务未返回会话结束事件')
 
     # ── _receiver_loop 的协助函数 ──
 
@@ -294,6 +341,7 @@ class Orchestrator:
             ctx.chunk_count_this_sentence += 1
         else:
             playback.push_pcm(ev.audio)
+            self.stats.add_decoded(len(ev.audio) / (2 * self.cfg.audio.output_sample_rate))
 
     def _handle_sentence(
         self, ev: TranslationEvent, ctx: "_ReceiverContext", playback: Playback
@@ -336,6 +384,7 @@ class Orchestrator:
             )
             return
         playback.push_pcm_at_device_rate(pcm)
+        self.stats.add_decoded(len(pcm) / (2 * ctx.playback_sr))
         logger.info(
             f"[sent #{ctx.sentence_idx}{suffix}] {ctx.chunk_count_this_sentence} chunks / "
             f"{blob_size} B ogg → {len(pcm)} B PCM @ {ctx.playback_sr}Hz "

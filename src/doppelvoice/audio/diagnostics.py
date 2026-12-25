@@ -27,10 +27,23 @@ class AudioStats:
     recorded_seconds: float = 0.0
     sent: int = 0
     received: int = 0
+    decoded_seconds: float = 0.0
+    first_audio_ms: int | None = None
+    _first_send: float | None = None
     peak_input: float = 0.0
     peak_output: float = 0.0
     _input: tuple[float, float] = (0., 0.)
     _output: tuple[float, float] = (0., 0.)
+
+    def mark_send(self):
+        if self._first_send is None:
+            self._first_send = time.monotonic()
+
+    def add_decoded(self, seconds: float):
+        """Time to first playable PCM, not the physical speaker latency."""
+        if seconds and self.first_audio_ms is None and self._first_send is not None:
+            self.first_audio_ms = round((time.monotonic() - self._first_send) * 1000)
+        self.decoded_seconds += seconds
 
     def record_input(self, pcm: bytes, rate: int):
         self.input_rms(_rms(pcm), len(pcm) / (2 * rate))
@@ -81,9 +94,9 @@ class AudioStats:
         elif self.output_level:
             status = 'Playing' if en else '正在输出'
         elif self.stage == 'connecting':
-            status = 'Connecting' if en else '正在连接豆包'
+            status = 'Connecting' if en else '正在连接翻译服务'
         elif self.stage == 'connected':
-            status = 'Connected' if en else '豆包已连接'
+            status = 'Connected' if en else '翻译服务已连接'
         elif self.recorded_seconds:
             status = 'Capturing' if en else '采集中'
         else:

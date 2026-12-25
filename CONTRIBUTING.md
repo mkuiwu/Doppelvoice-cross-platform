@@ -11,7 +11,7 @@ python -m venv .venv
 .venv\Scripts\pip install -e ".[dev]"     :: installs runtime + dev (pytest, pyinstaller, etc.)
 ```
 
-Copy `.env.example` to `.env` and fill in your Doubao credentials.
+For macOS, follow the [Mac setup](README.md#mac-快速开始) and install `pytest` in the virtual environment. Offline unit tests do not require credentials. For live translation only, configure Doubao or Qwen in Settings. Do not attach `.env`, recordings or the usage ledger to issues.
 
 ## Run tests
 
@@ -46,7 +46,7 @@ The `examples/probe_*.py` scripts are interactive E2E probes that hit the live A
 ## Reporting issues
 
 Please include:
-- Windows version (`winver`)
+- macOS version (`sw_vers -productVersion`) or Windows version (`winver`)
 - Python version (`python --version`) — or note "using bundled .exe"
 - Audio device names (output of `Doppelvoice.exe --list-devices` or `run.bat --list-devices`)
 - Relevant log excerpt from `logs/doppelvoice_*.log` (logs auto-redact API keys but double-check before sharing)
@@ -60,4 +60,4 @@ Please include:
 - Subtitle overlay window (always-on-top transparent)
 - Windows system tray controls and packaged installers
 - End-to-end validation on physical Windows hardware and more meeting apps
-- More languages once Doubao adds them (currently 9 supported)
+- Provider-specific language support and accessibility improvements

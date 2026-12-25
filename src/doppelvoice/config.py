@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -56,6 +57,14 @@ def _resolve_project_root() -> Path:
 
 
 PROJECT_ROOT = _resolve_project_root()
+QWEN_MODEL = 'qwen3.8-livetranslate-flash-realtime'
+QWEN_REGIONS = ('cn-beijing', 'ap-southeast-1')
+PROVIDERS = ('doubao', 'qwen')
+
+
+def valid_workspace(value: str) -> bool:
+    """Workspace is exactly one DNS label, never a URL or host suffix."""
+    return re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', value) is not None
 
 
 @dataclass(frozen=True)
@@ -68,17 +77,43 @@ class Credentials:
     resource_id: str = "volc.service_type.10053"
     # 保留旧版三个位置参数的顺序。
     api_key: str = field(default="", repr=False)
+    # The provider travels with its own key in every immutable session snapshot.
+    provider: str = 'doubao'
+    workspace: str = ''
+    region: str = 'cn-beijing'
+    qwen_model: str = QWEN_MODEL
+
+    @property
+    def ready(self) -> bool:
+        if self.provider == 'qwen':
+            return bool(self.api_key.strip() and valid_workspace(self.workspace) and self.region in QWEN_REGIONS)
+        return self.provider == 'doubao' and bool(self.api_key.strip() or
+                                                  (self.app_key.strip() and self.access_key.strip()))
 
     @staticmethod
-    def from_env() -> "Credentials":
-        load_dotenv(PROJECT_ROOT / ".env")
+    def from_env(provider: str | None = None, *, allow_missing: bool = False) -> "Credentials":
+        load_dotenv(PROJECT_ROOT / ".env", encoding='utf-8-sig')
+        provider = provider or os.getenv('TRANSLATION_PROVIDER', 'doubao').strip().lower()
+        if provider not in PROVIDERS:
+            raise RuntimeError('TRANSLATION_PROVIDER 仅支持 doubao 或 qwen')
+        if provider == 'qwen':
+            cred = Credentials(provider='qwen', api_key=os.getenv('DASHSCOPE_API_KEY', '').strip(),
+                               workspace=os.getenv('DASHSCOPE_WORKSPACE', '').strip(),
+                               region=os.getenv('QWEN_REGION', 'cn-beijing').strip(),
+                               qwen_model=os.getenv('QWEN_MODEL', QWEN_MODEL).strip())
+            if not allow_missing and not cred.ready:
+                raise RuntimeError('请配置千问 DASHSCOPE_API_KEY、DASHSCOPE_WORKSPACE 和正确的 QWEN_REGION')
+            return cred
         resource_id = os.getenv("DOUBAO_RESOURCE_ID", "").strip() or "volc.service_type.10053"
+        auth = os.getenv('DOUBAO_AUTH_MODE', '').strip()
         api_key = os.getenv("DOUBAO_API_KEY", "").strip()
-        if api_key:
+        if api_key and auth != 'legacy':
             return Credentials(api_key=api_key, resource_id=resource_id)
         app_key = os.getenv("DOUBAO_APP_KEY", "").strip()
         access_key = os.getenv("DOUBAO_ACCESS_KEY", "").strip()
-        if not app_key or not access_key:
+        if auth == 'api':
+            app_key = access_key = ''
+        if not allow_missing and (not app_key or not access_key):
             raise RuntimeError(
                 "缺少豆包同传密钥。请设置 DOUBAO_API_KEY，"
                 "或同时设置旧版 DOUBAO_APP_KEY 和 DOUBAO_ACCESS_KEY。"
@@ -183,11 +218,32 @@ class AppConfig:
     # 隐私敏感：默认关闭，开启后译音原始 ogg / 字幕文本会落盘
     dump_audio_to_disk: bool = False
     log_subtitle_text: bool = False
+    hotkeys: bool = True
+    warm: bool = True
+    show_source: bool = True
+    font_size: int = 21
+
+    @property
+    def provider(self) -> str:
+        return self.credentials.provider
+
+    @property
+    def direction(self) -> str:
+        source = 'auto' if self.provider == 'qwen' else self.translation.source_language
+        return f'{source} → {self.translation.target_language}'
+
+    @property
+    def model(self) -> str:
+        if self.provider == 'qwen':
+            return self.credentials.qwen_model
+        return self.credentials.resource_id
 
     @staticmethod
-    def load(*, credentials: Credentials | None = None) -> "AppConfig":
-        load_dotenv(PROJECT_ROOT / ".env")
-        cfg = AppConfig(credentials=credentials or Credentials.from_env())
+    def load(*, credentials: Credentials | None = None, allow_missing: bool = False) -> "AppConfig":
+        load_dotenv(PROJECT_ROOT / ".env", encoding='utf-8-sig')
+        if credentials is None:
+            credentials = Credentials.from_env(allow_missing=True) if allow_missing else Credentials.from_env()
+        cfg = AppConfig(credentials=credentials)
         # 选择性读环境变量覆盖默认；frozen 子 config 用 replace 重建
         translation_overrides: dict[str, object] = {}
         if src := os.getenv("SOURCE_LANG"):
@@ -200,6 +256,8 @@ class AppConfig:
             translation_overrides["speaker_id"] = sp
         if dn := os.getenv("DENOISE"):
             translation_overrides["denoise"] = dn.lower() in ("1", "true", "yes")
+        if clone := os.getenv('VOICE_CLONE'):
+            translation_overrides['voice_clone'] = clone.lower() in ('1', 'true', 'yes')
         if translation_overrides:
             cfg.translation = replace(cfg.translation, **translation_overrides)
 
@@ -208,6 +266,24 @@ class AppConfig:
             audio_overrides["input_device"] = dev_in
         if dev_out := os.getenv("OUTPUT_DEVICE"):
             audio_overrides["output_device"] = dev_out
+        if monitor := os.getenv('MONITOR_DEVICE'):
+            audio_overrides['monitor_device'] = monitor
+        if route := os.getenv('OUTPUT_MODE'):
+            if route not in ('meeting', 'local', 'both'):
+                raise RuntimeError('OUTPUT_MODE 必须为 meeting / local / both')
+            audio_overrides['output_mode'] = route
+        for key, field_name, low, high in (
+            ('CHUNK_MS', 'chunk_ms', 10, 1000), ('JITTER_MS', 'jitter_buffer_ms', 0, 5000),
+            ('OUTPUT_RATE', 'output_sample_rate', 8000, 192000),
+            ('SILENCE_THRESHOLD', 'silence_rms_threshold', 0, 1),
+        ):
+            if value := os.getenv(key):
+                try:
+                    number = float(value) if key == 'SILENCE_THRESHOLD' else int(value)
+                    if low <= number <= high:
+                        audio_overrides[field_name] = number
+                except ValueError:
+                    pass
         if audio_overrides:
             cfg.audio = replace(cfg.audio, **audio_overrides)
 
@@ -217,6 +293,12 @@ class AppConfig:
             cfg.dump_audio_to_disk = True
         if os.getenv("LOG_SUBTITLE", "").lower() in ("1", "true", "yes"):
             cfg.log_subtitle_text = True
+        cfg.hotkeys = os.getenv('GLOBAL_HOTKEYS', '1').lower() in ('1', 'true', 'yes')
+        cfg.warm = os.getenv('PREWARM', '1').lower() in ('1', 'true', 'yes')
+        cfg.show_source = os.getenv('SHOW_SOURCE', '1').lower() in ('1', 'true', 'yes')
+        size = os.getenv('SUBTITLE_SIZE', '21')
+        if size in ('18', '21', '24'):
+            cfg.font_size = int(size)
         return cfg
 
     def snapshot(self) -> "AppConfig":

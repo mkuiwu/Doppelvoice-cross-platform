@@ -6,14 +6,17 @@ from dataclasses import replace
 from typing import Callable
 
 import sounddevice as sd
+from loguru import logger
 
 from doppelvoice.audio.capture import MicCapture
+from doppelvoice.audio.debug_output import translated_wav
 from doppelvoice.audio.devices import DeviceInfo, find_device, list_devices
 from doppelvoice.audio.opus_decoder import OggOpusDecoder
 from doppelvoice.audio.playback import RoutedPlayback
 from doppelvoice.audio.routing import monitor
 from doppelvoice.config import AppConfig, AudioConfig
-from doppelvoice.engine.doubao import DoubaoClient, TranslationEvent
+from doppelvoice.engine.base import TranslationClient, TranslationEvent
+from doppelvoice.engine.factory import create_client, session_config
 from doppelvoice.engine.warm import WarmConnection
 from doppelvoice.pipeline.raw import is_virtual_device, validate_route
 
@@ -40,7 +43,7 @@ def _devices(audio: AudioConfig) -> tuple[DeviceInfo, DeviceInfo]:
     return mic, output
 
 
-async def _send(client: DoubaoClient, chunks: asyncio.Queue[bytes], first: bytes,
+async def _send(client: TranslationClient, chunks: asyncio.Queue[bytes], first: bytes,
                 cfg: AppConfig, finishing: asyncio.Event) -> float:
     # 建连时积压的音频也按实时节奏发送，不突发补发；空字节串表示采集已结束。
     bytes_per_second = cfg.audio.input_sample_rate * 2
@@ -63,6 +66,8 @@ async def _send(client: DoubaoClient, chunks: asyncio.Queue[bytes], first: bytes
         del packet[:packet_size]
         await asyncio.sleep(max(0, next_send - loop.time()))
         next_send = loop.time() + len(payload) / bytes_per_second
+        if cfg.audio.stats is not None:
+            cfg.audio.stats.mark_send()
         await asyncio.wait_for(client.send_audio(payload), timeout=5)
         sent += len(payload)
         if cfg.audio.stats is not None:
@@ -72,19 +77,33 @@ async def _send(client: DoubaoClient, chunks: asyncio.Queue[bytes], first: bytes
     return sent / bytes_per_second
 
 
-async def _receive(client: DoubaoClient, playback: RoutedPlayback, cfg: AppConfig,
+async def _receive(client: TranslationClient, playback: RoutedPlayback, cfg: AppConfig,
                    finishing: asyncio.Event, on_event: Callable[[TranslationEvent], None]) -> float:
     decoder = OggOpusDecoder() if cfg.audio.output_format == "ogg_opus" else None
+    rate = playback.device_sample_rate if decoder else cfg.audio.output_sample_rate
+    with translated_wav(cfg, rate) as save:
+        return await _receive_stream(client, playback, cfg, finishing, on_event, decoder, save)
+
+
+async def _receive_stream(client, playback, cfg, finishing, on_event, decoder, save) -> float:
     seconds = 0.0
+
+    def add_duration(duration: float):
+        nonlocal seconds
+        seconds += duration
+        if cfg.audio.stats is not None:
+            cfg.audio.stats.add_decoded(duration)
+
     async for ev in client.iter_events():
         if ev.kind == "error":
-            raise RuntimeError(f"豆包同传错误 {ev.status_code}: {ev.message}")
+            raise RuntimeError(f"{cfg.provider} 同传错误 {ev.status_code or ''}: {ev.message}")
         if ev.kind == "audio" and ev.audio:
             if cfg.audio.stats is not None:
                 cfg.audio.stats.received += len(ev.audio)
             if decoder is None:
                 playback.push_pcm(ev.audio)
-                seconds += len(ev.audio) / 2 / cfg.audio.output_sample_rate
+                save(ev.audio)
+                add_duration(len(ev.audio) / 2 / cfg.audio.output_sample_rate)
             else:
                 decoder.feed(ev.audio)
         if ev.kind in ("sentence_start", "sentence_end", "tts_ended", "session_finished"):
@@ -93,12 +112,15 @@ async def _receive(client: DoubaoClient, playback: RoutedPlayback, cfg: AppConfi
                 if not pcm:
                     raise RuntimeError("译音解码失败")
                 playback.push_pcm_at_device_rate(pcm)
-                seconds += len(pcm) / 2 / playback.device_sample_rate
+                save(pcm)
+                add_duration(len(pcm) / 2 / playback.device_sample_rate)
         if ev.kind in ("source_text", "target_text", "usage"):
+            if cfg.log_subtitle_text and ev.kind != 'usage' and ev.text and ev.is_definite:
+                logger.info('Subtitle {}: {}', ev.kind, ev.text)
             on_event(ev)
         if ev.kind == "session_finished":
             if not finishing.is_set():
-                raise RuntimeError("豆包同传会话提前结束")
+                raise RuntimeError("同传会话提前结束")
             on_event(ev)
             return seconds
     raise RuntimeError("连接在收到 SessionFinished 前断开")
@@ -110,6 +132,9 @@ async def run_press(cfg: AppConfig, released: asyncio.Event,
     """返回实际发送的单声道输入和解码的译音秒数；出错交给调用方提示。"""
     if released.is_set():
         return 0.0, 0.0
+    cfg = session_config(cfg)
+    if cfg.provider != 'doubao':
+        warm = None
     if cfg.audio.channels != 1 or cfg.audio.bits != 16:
         raise ValueError("按住说话需要 16 位单声道采集")
     mic, output = _devices(cfg.audio)
@@ -118,7 +143,7 @@ async def run_press(cfg: AppConfig, released: asyncio.Event,
     capture_cfg = replace(cfg.audio, chunk_ms=_CAPTURE_MS, silence_rms_threshold=0.0)
     capture = MicCapture(capture_cfg, chunks, asyncio.get_running_loop())
     playback = RoutedPlayback(cfg.audio)
-    client = None if warm else DoubaoClient(cfg)
+    client = None if warm else create_client(cfg)
     tasks: list[asyncio.Task] = []
 
     async def stop_on_release() -> None:

@@ -49,6 +49,8 @@ class WarmConnection:
 
     async def prepare(self, cfg: AppConfig):
         await self.close()
+        if cfg.provider != 'doubao':
+            return
         self._enabled = True
         client = DoubaoClient(cfg)
         self._opening = asyncio.current_task()
@@ -62,6 +64,8 @@ class WarmConnection:
             self._opening = None
 
     async def start(self, cfg: AppConfig) -> DoubaoClient:
+        if cfg.provider != 'doubao':
+            raise ValueError('Only Doubao supports connection reuse')
         if self._opening:
             await asyncio.gather(asyncio.shield(self._opening), return_exceptions=True)
         cached = self._pop()

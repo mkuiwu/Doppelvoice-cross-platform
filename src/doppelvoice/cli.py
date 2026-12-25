@@ -19,7 +19,7 @@ def _make_parser() -> argparse.ArgumentParser:
         description=(
             "Doppelvoice — real-time speech-to-speech translation with zero-shot "
             "voice cloning across 9 languages (zh/en/ja/id/es/pt/de/fr + zhen "
-            "bilingual ZH⇄EN auto), powered by Doubao Seed LiveInterpret 2.0 + "
+            "bilingual ZH⇄EN auto on Doubao), powered by Doubao or Qwen + "
             "VB-Audio Virtual Cable."
         ),
     )
@@ -67,20 +67,14 @@ def _apply_overrides(cfg: AppConfig, args: argparse.Namespace) -> None:
 
 async def _api_probe(cfg: AppConfig) -> bool:
     """连通性测试：建 WS + StartSession + FinishSession。全流程过才算通过。"""
-    from doppelvoice.engine.doubao import DoubaoClient
-    client = DoubaoClient(cfg)
+    from doppelvoice.engine.factory import probe
     try:
-        await client.connect()
-        logger.info("✓ WS 握手成功（header 鉴权通过）")
-        await client.start_session()
-        logger.info("✓ StartSession 成功（session 参数合法）")
+        await probe(cfg)
+        logger.info("{} session ready; no audio sent", cfg.provider)
         return True
     except Exception as e:
         logger.error(f"✗ API 连通失败: {e}")
         return False
-    finally:
-        await client.finish_session()
-        await client.close()
 
 
 def main() -> int:
@@ -125,6 +119,9 @@ def main() -> int:
     from doppelvoice.pipeline.orchestrator import Orchestrator
     try:
         asyncio.run(Orchestrator(cfg).run())
+    except (RuntimeError, ValueError) as exc:
+        logger.error('Translation failed: {}', exc)
+        return 1
     except KeyboardInterrupt:
         logger.info("收到 Ctrl+C，退出")
     return 0

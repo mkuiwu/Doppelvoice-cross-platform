@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QObject, Signal
 
-from doppelvoice.engine.doubao import TranslationEvent
+from doppelvoice.engine.base import TranslationEvent
 
 
 class GuiEventBus(QObject):

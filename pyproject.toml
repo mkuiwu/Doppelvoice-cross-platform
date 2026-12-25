@@ -1,11 +1,11 @@
 [project]
 name = "doppelvoice"
-version = "0.4.0"
-description = "Push-to-talk Doubao speech translation and local microphone passthrough for Windows and macOS."
+version = "0.5.0"
+description = "Mac-first push-to-talk speech translation with Doubao or Qwen and local microphone passthrough for macOS and Windows."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
-keywords = ["speech-translation", "voice-cloning", "doubao", "seed-liveinterpret", "real-time", "speech-to-speech"]
+keywords = ["speech-translation", "voice-cloning", "doubao", "qwen", "seed-liveinterpret", "real-time", "speech-to-speech"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Win32 (MS Windows)",

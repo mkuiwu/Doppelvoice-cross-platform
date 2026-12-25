@@ -7,6 +7,8 @@ import sys
 import threading
 import time
 from dataclasses import replace
+from datetime import datetime
+from typing import Callable
 
 import numpy as np
 import sounddevice as sd
@@ -16,16 +18,21 @@ from doppelvoice.audio.devices import list_devices
 from doppelvoice.audio.diagnostics import AudioStats
 from doppelvoice.audio.selfcheck import run_selfcheck
 from doppelvoice.config import AppConfig, Credentials
-from doppelvoice.engine.doubao import TranslationEvent
+from doppelvoice.engine.base import TranslationEvent
+from doppelvoice.engine.factory import probe
+from doppelvoice.engine.pricing import estimate, price
 from doppelvoice.engine.usage import TokenUsage
 from doppelvoice.engine.warm import WarmConnection
 from doppelvoice.gui.env_io import has_credentials
+from doppelvoice.gui.usage_history import RunRecord, UsageLedger, new_record
 from doppelvoice.pipeline.ptt import _devices, run_press
 from doppelvoice.pipeline.raw import run_raw
 from doppelvoice.utils.log import safe_error_message
 
 OUTPUT = 'BlackHole 2ch'
 MAX_HOLD = 180  # 防止键盘断连或误触导致长期开麦
+LOCAL_MODES = ('raw', 'preview', 'passthrough')
+ACTIVE_MODES = ('hold', 'manual', *LOCAL_MODES)
 
 
 def play_test_tone():
@@ -42,8 +49,11 @@ def play_test_tone():
 
 
 class PressController:
-    def __init__(self, output_device: str | None = None):
+    def __init__(self, output_device: str | None = None, *, ledger: UsageLedger | None = None,
+                 on_record: Callable[[RunRecord], None] | None = None):
         self.output_device = output_device
+        self.ledger = ledger or UsageLedger()
+        self.on_record = on_record
         self._idle_message = '待机 · 按住右 Alt 说话' if sys.platform == 'win32' else '待机 · 按住右 Option 说话'
         self.mode = 'idle'
         self.message = self._idle_message
@@ -56,7 +66,10 @@ class PressController:
         self.tokens = TokenUsage()
         self.reports = self.unreported = 0
         self._reported = False
-        self._estimated = 0.0
+        self._cost = 0.0
+        self._run_started_at = ''
+        self._run_input_device = ''
+        self._run_output_device = ''
         self._warm = WarmConnection()
         self._preheat = None
         self.reuse = False
@@ -81,15 +94,27 @@ class PressController:
 
     @property
     def cost(self):
-        return self.tokens.price + self._estimated
+        return self._cost
+
+    def current_cost(self):
+        if not self._run_started_at or self._run_mode != 'translation':
+            return 0.0
+        if self._reported:
+            return price(self._provider, self._region, self._run_tokens)
+        return estimate(self._provider, self._region, self.stats.sent / (2 * self._input_rate),
+                        self.stats.decoded_seconds)
+
+    def probe(self, cfg: AppConfig):
+        """A settings probe must not change the active account or its warm socket."""
+        return asyncio.run_coroutine_threadsafe(probe(cfg.snapshot()), self._loop)
 
     def prepare(self, cfg: AppConfig | None, enabled: bool):
         """只预热传输层，不创建翻译会话，也不发送静音。"""
-        self.reuse = enabled
+        self.reuse = bool(enabled and cfg and cfg.provider == 'doubao')
         if self._preheat:
             self._preheat.cancel()
             self._preheat = None
-        if enabled and cfg and has_credentials(cfg.credentials):
+        if self.reuse and cfg and has_credentials(cfg.credentials):
             self.message = '正在预热连接 · 未开麦'
             self._preheat = asyncio.run_coroutine_threadsafe(self._warm.prepare(cfg.snapshot()), self._loop)
         else:
@@ -102,10 +127,13 @@ class PressController:
         self.mode = 'check'
         self.error = ''
         self._finishing_mode = None
-        self.message = '正在验证豆包同传 · 不开麦'
+        self.message = '正在验证翻译服务 · 不开麦'
+        self._begin_run('check', cfg)
         self._future = asyncio.run_coroutine_threadsafe(self._check(cfg.snapshot()), self._loop)
 
     async def _check(self, cfg):
+        if not self.reuse or cfg.provider != 'doubao':
+            return await probe(cfg)
         start = time.monotonic()
         client = await self._warm.start(cfg)
         try:
@@ -136,9 +164,9 @@ class PressController:
             if raw or (cfg is not None and has_credentials(cfg.credentials)):
                 self.start(cfg, desired)
             else:
-                self.message = '按键已识别 · 请先载入豆包同传密钥'
+                self.message = '按键已识别 · 请先配置所选翻译服务的凭据'
         self._blocked_until_up = bool(desired)
-        if self.mode in ('hold', 'raw', 'manual', 'preview') and time.monotonic() >= self._deadline:
+        if self.mode in ACTIVE_MODES and time.monotonic() >= self._deadline:
             self.stop()
 
     def selfcheck(self, cfg: AppConfig):
@@ -149,6 +177,9 @@ class PressController:
         self._finishing_mode = None
         self.message = '准备录制 5 秒 · 本机回放，不上传'
         self.stats = AudioStats(stage='opening')
+        self._begin_run('selfcheck')
+        self._run_input_device = cfg.audio.input_device or '系统默认麦克风'
+        self._run_output_device = cfg.audio.monitor_device or ''
         self._cancel_check = threading.Event()
         # 只传设备配置；录制前再次强制本地路由，不能触碰虚拟输出和翻译凭据。
         audio = replace(cfg.audio, output_mode='local', output_device=None, stats=self.stats)
@@ -163,7 +194,7 @@ class PressController:
     def start(self, cfg: AppConfig | None, mode: str):
         if self.mode != 'idle':
             return
-        local_voice = mode in ('raw', 'preview')
+        local_voice = mode in LOCAL_MODES
         if local_voice:
             # 本地直通根本不需要凭据，连会话快照也不传入密钥。
             cfg = AppConfig(credentials=Credentials()) if cfg is None else replace(cfg, credentials=Credentials())
@@ -171,7 +202,7 @@ class PressController:
                 cfg = replace(cfg, audio=replace(cfg.audio, output_mode='local'))
         elif cfg is None or not has_credentials(cfg.credentials):
             return
-        output = self.output_device or (cfg.audio.output_device if sys.platform == 'win32' else OUTPUT)
+        output = self.output_device or cfg.audio.output_device
         self.stats = AudioStats(stage='opening')
         cfg = replace(cfg, audio=replace(cfg.audio, output_device=output, stats=self.stats),
                       translation=replace(cfg.translation, mode='s2s'))
@@ -181,11 +212,16 @@ class PressController:
         self._finishing_mode = None
         self.message = '正在打开麦克风（原声直通）…' if local_voice else '正在打开麦克风…'
         self._deadline = time.monotonic() + MAX_HOLD
+        self._begin_run('raw' if local_voice else 'translation', None if local_voice else cfg)
+        self._run_input_device = cfg.audio.input_device or '系统默认麦克风'
+        devices = [cfg.audio.output_device] if cfg.audio.output_mode != 'local' else []
+        if cfg.audio.output_mode != 'meeting':
+            devices.append(cfg.audio.monitor_device)
+        self._run_output_device = ' + '.join(filter(None, devices))
         self._release = asyncio.Event()
-        self._reported = False
         if local_voice:
             task = self._raw(cfg, self._release)
-        elif self.reuse:
+        elif self.reuse and cfg.provider == 'doubao':
             task = run_press(cfg, self._release, self._event, warm=self._warm)
         else:
             task = run_press(cfg, self._release, self._event)
@@ -205,9 +241,9 @@ class PressController:
             self._cancel_check.set()
             self.message = '正在取消自检…'
             return
-        if self.mode in ('hold', 'raw', 'manual', 'preview'):
+        if self.mode in ACTIVE_MODES:
             finishing_mode = self.mode
-            was_raw = self.mode in ('raw', 'preview')
+            was_raw = self.mode in LOCAL_MODES
             if self.mode in ('hold', 'raw'):
                 self._blocked_until_up = True
             self.mode = 'finishing'
@@ -222,7 +258,59 @@ class PressController:
             self.error = ''
             self._finishing_mode = None
             self.message = '正在向 BlackHole 发送两声测试音…'
+            self._begin_run('tone')
             self._future = asyncio.run_coroutine_threadsafe(asyncio.to_thread(play_test_tone), self._loop)
+
+    def _begin_run(self, mode: str, cfg: AppConfig | None = None) -> None:
+        self._run_started_at = datetime.now().astimezone().isoformat(timespec='seconds')
+        self._run_mode = mode
+        self._provider = cfg.provider if cfg else 'local'
+        self._model = cfg.model if cfg else ''
+        self._direction = cfg.direction if mode == 'translation' else ''
+        self._region = cfg.credentials.region if self._provider == 'qwen' else ''
+        self._input_rate = cfg.audio.input_sample_rate if cfg and cfg.provider == 'doubao' else 16000
+        self._run_input_device = self._run_output_device = ''
+        self._run_tokens = TokenUsage()
+        self._reported = False
+
+    def _save_record(self, record: RunRecord) -> None:
+        self.ledger.record(record)
+        if self.on_record is not None:
+            try:
+                self.on_record(record)
+            except Exception:
+                logger.debug('usage record callback failed', exc_info=True)
+
+    def _record_current(self, mode: str, status: str, *,
+                        recorded_seconds: float = 0.0, output_seconds: float = 0.0,
+                        raw_seconds: float = 0.0, error: str = '') -> None:
+        if not self._run_started_at:
+            return
+        cost = estimated_cost = 0.0
+        if mode == 'translation':
+            if status == 'error':
+                recorded_seconds = self.stats.sent / (2 * self._input_rate)
+                output_seconds = self.stats.decoded_seconds
+            self.seconds_in += recorded_seconds
+            self.seconds_out += output_seconds
+            if self._reported:
+                cost = price(self._provider, self._region, self._run_tokens)
+            elif recorded_seconds or output_seconds:
+                self.unreported += 1
+                cost = estimated_cost = estimate(self._provider, self._region, recorded_seconds, output_seconds)
+            self._cost += cost
+        self._save_record(new_record(
+            mode=mode, status=status, started_at=self._run_started_at, tokens=self._run_tokens,
+            provider=self._provider, model=self._model, region=self._region,
+            direction=self._direction, first_audio_ms=self.stats.first_audio_ms,
+            cost=max(0.0, cost), estimated_cost=max(0.0, estimated_cost),
+            reported=bool(self._reported), recorded_seconds=recorded_seconds,
+            output_seconds=output_seconds, raw_seconds=raw_seconds,
+            sent_bytes=self.stats.sent, received_bytes=self.stats.received,
+            input_device=self._run_input_device, output_device=self._run_output_device,
+            error=error,
+        ))
+        self._run_started_at = ''
 
     def poll(self, on_event=None):
         if self._preheat and self._preheat.done():
@@ -239,15 +327,16 @@ class PressController:
                 self.message = '请正常说话 · 录满 5 秒后自动回放'
             elif self.stats.stage == 'replay':
                 self.message = '录音结束 · 请听耳机里的回放'
-        elif self.mode in ('raw', 'preview') and self.stats.recorded_seconds:
+        elif self.mode in LOCAL_MODES and self.stats.recorded_seconds:
             self.message = ('正在试听原声 · 点击「停止试听」结束' if self.mode == 'preview'
-                            else '原声直通 · 不经过豆包')
+                            else '原声直通 · 仅本地处理')
         done = self._future.done()
         while not self._events.empty():
             ev = self._events.get_nowait()
             if ev.kind == 'usage' and ev.usage is not None:
                 self._reported = True
                 self.reports += 1
+                self._run_tokens = self._run_tokens + ev.usage
                 self.tokens = self.tokens + ev.usage
             if on_event is not None:
                 on_event(ev)
@@ -257,9 +346,9 @@ class PressController:
                 self.target = ev.text
             if self.mode in ('hold', 'manual'):
                 if ev.kind == 'capture_started':
-                    self.message = '正在采集 · 正在连接豆包'
+                    self.message = '正在采集 · 正在连接翻译服务'
                 elif ev.kind == 'session_started':
-                    self.message = '正在采集 · 已连接豆包'
+                    self.message = '正在采集 · 已连接翻译服务'
         if not done:
             return
         try:
@@ -269,36 +358,43 @@ class PressController:
                 if self._cancel_check.is_set():
                     self.stats.stage = 'cancelled'
                     self.message = '自检已取消'
+                    self._record_current('selfcheck', 'cancelled', recorded_seconds=self.stats.recorded_seconds)
                 elif self.stats.quiet:
                     self.message = '录音接近静音 · 请换一个麦克风并检查输入音量'
+                    self._record_current('selfcheck', 'no_output', recorded_seconds=self.stats.recorded_seconds)
                 elif self.stats.peak_output > .001:
                     self.message = '已送出回放 · 若没听到，请检查所选耳机和音量'
+                    self._record_current('selfcheck', 'success', recorded_seconds=self.stats.recorded_seconds,
+                                         output_seconds=self.stats.recorded_seconds)
                 else:
                     self.message = '没有检测到有效回放信号，请检查输入和输出设备'
+                    self._record_current('selfcheck', 'no_output', recorded_seconds=self.stats.recorded_seconds)
             elif completed_mode == 'check':
                 self.message = f'同传鉴权成功 · 会话就绪 {result} ms · 未发送音频'
+                self._record_current('check', 'authenticated')
             elif completed_mode == 'tone':
-                self.message = '测试音已发送 · 请检查 Zoom 麦克风电平或回放'
-            elif completed_mode in ('raw', 'preview'):
+                self.message = '测试音已发送 · 请检查会议软件麦克风电平或回放'
+                self._record_current('tone', 'success')
+            elif completed_mode in LOCAL_MODES:
                 self.raw_seconds += float(result)
                 self.message = ('原声输入接近静音 · 请换麦克风再试' if self.stats.quiet else
                                 '待机 · 原声直通已结束')
+                self._record_current('raw', 'no_output' if self.stats.quiet else 'success',
+                                     recorded_seconds=float(result), raw_seconds=float(result))
             else:
                 sent, played = result
-                self.seconds_in += sent
-                self.seconds_out += played
-                if not self._reported and (sent or played):
-                    self.unreported += 1
-                    self._estimated += TokenUsage(sent * 6.25, 0, played * 25).price
                 self.message = (self._idle_message if played else
                                 '输入接近静音 · 请换麦克风再试' if self.stats.quiet else
                                 '已上传但未收到译音 · 请用完整短句再试' if sent else
                                 '未上传音频 · 请等显示采集中后再说话')
+                self._record_current('translation', 'success' if played else ('no_output' if sent else 'error'),
+                                     recorded_seconds=sent, output_seconds=played)
         except Exception as exc:
             self.stats.stage = 'error'
             logger.exception('Audio session failed, mode={}', self.mode)
             self.error = safe_error_message(exc) or '请检查网络、密钥和音频设备'
             self.message = '失败 · ' + self.error
+            self._record_current(getattr(self, '_run_mode', self._finishing_mode or self.mode), 'error', error=self.error)
         finally:
             if self.stats.stage not in ('idle', 'cancelled', 'error'):
                 self.stats.stage = 'done'

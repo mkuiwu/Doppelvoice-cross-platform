@@ -1,4 +1,4 @@
-"""主题 / QSS 样式。深色为主，浅色备选。"""
+"""Qt color tokens and styles. Keep speech-panel styles scoped to the main window."""
 from __future__ import annotations
 
 from typing import Literal
@@ -15,27 +15,35 @@ TOKENS_DARK = {
     "text":          "#e0e0e0",
     "text_muted":    "#888888",
     "text_dim":      "#666666",
-    "primary":       "#00d4aa",
-    "primary_hover": "#1ee5be",
+    "primary":       "#82aeff",
+    "primary_hover": "#4280f8",
+    "meter":         "#43526d",
+    "tint":          "#263756",
+    "success_bg":    "#18483f",
+    "error_bg":      "#442430",
     "danger":        "#ff6b6b",
     "warn":          "#ffd93d",
     "ok":            "#00d4aa",
 }
 
 TOKENS_LIGHT = {
-    "bg":            "#fafbfc",
+    "bg":            "#ffffff",
     "bg_alt":        "#ffffff",
-    "surface":       "#f0f1f4",
-    "surface_hover": "#e3e5ea",
-    "border":        "#dcdee3",
-    "text":          "#1a1a2e",
-    "text_muted":    "#666666",
+    "surface":       "#f8fafd",
+    "surface_hover": "#e9eff8",
+    "border":        "#e4e9f1",
+    "text":          "#17243a",
+    "text_muted":    "#64738a",
     "text_dim":      "#999999",
-    "primary":       "#00b894",
-    "primary_hover": "#00a884",
-    "danger":        "#d63031",
-    "warn":          "#fdcb6e",
-    "ok":            "#00b894",
+    "primary":       "#2765e7",
+    "primary_hover": "#2059d0",
+    "danger":        "#ba3945",
+    "warn":          "#a36512",
+    "ok":            "#008667",
+    "meter":         "#cfdbed",
+    "tint":          "#e8f1ff",
+    "success_bg":    "#e6f8f1",
+    "error_bg":      "#ffedea",
 }
 
 
@@ -82,18 +90,6 @@ QMenu::separator {{
     height: 1px;
     background-color: {t['border']};
     margin: 4px 8px;
-}}
-
-QToolBar {{
-    background-color: {t['bg']};
-    border: none;
-    spacing: 6px;
-    padding: 8px 12px;
-}}
-QToolBar::separator {{
-    background-color: {t['border']};
-    width: 1px;
-    margin: 4px 6px;
 }}
 
 QPushButton {{
@@ -198,26 +194,46 @@ QLabel#h2 {{
     color: {t['text']};
 }}
 
-QLabel#statusBadge {{
-    background-color: {t['surface']};
-    border-radius: 12px;
-    padding: 4px 14px;
-    color: {t['text_muted']};
-    font-weight: 600;
-    font-size: 12px;
+QLabel#brand {{ font-size: 20px; font-weight: bold; }}
+QLabel#logo {{ background: #2f70f6; border-radius: 10px; }}
+QLabel#badge {{ font-size: 12px; font-weight: 600; border-radius: 12px; padding: 4px 10px; }}
+QLabel#badge[state="ready"], QLabel#badge[state="raw"] {{ color: {t['ok']}; background: {t['success_bg']}; }}
+QLabel#badge[state="busy"], QLabel#targetTag, QLabel#noteIcon {{ color: {t['primary']}; background: {t['tint']}; }}
+QLabel#badge[state="error"] {{ color: {t['danger']}; background: {t['error_bg']}; }}
+QLabel#badge[state="off"], QLabel#sourceTag {{ color: {t['text_muted']}; background: {t['surface']}; }}
+QLabel#noteIcon {{ border-radius: 10px; }}
+QLabel#sourceTag, QLabel#targetTag {{ font-size: 11px; border-radius: 5px; padding: 3px 6px; font-weight: 600; }}
+QFrame#shortcutCard, QFrame#devices {{ border: 1px solid {t['border']}; border-radius: 12px; }}
+QFrame#shortcutCard {{ background: {t['surface']}; }}
+QLabel#keycap {{ background: {t['bg']}; border: 1px solid {t['border']}; border-radius: 5px; padding: 3px 8px; font-size: 12px; }}
+QLabel#shortTranslate, QLabel#shortRaw {{ font-size: 14px; font-weight: 600; color: {t['primary']}; }}
+QLabel#shortRaw {{ color: {t['ok']}; }}
+QLabel#noteTitle {{ font-size: 16px; font-weight: 600; }}
+QLabel#noteTip, QLabel#deviceTitle, QLabel#deviceArrow {{ color: {t['text_muted']}; font-size: 13px; }}
+QLabel#deviceArrow {{ font-size: 21px; }}
+QLabel#deviceValue {{ font-size: 13px; font-weight: 600; }}
+QFrame#deviceLine {{ background-color: {t['border']}; margin: 0 14px; }}
+QPushButton#quietButton, QPushButton#deviceRow {{
+    background: transparent; color: {t['text_muted']}; font-size: 13px; padding: 4px 6px;
+    border: none; min-width: 0; min-height: 0; border-radius: 8px;
 }}
-QLabel#statusBadge[state="running"] {{
-    background-color: {t['primary']};
-    color: {t['bg']};
+QPushButton#deviceRow {{ padding: 0; }}
+QPushButton#quietButton:hover:enabled, QPushButton#deviceRow:hover:enabled {{ background: {t['surface_hover']}; }}
+QPushButton#primaryAction, QPushButton#stopAction, QPushButton#secondaryAction {{
+    border-radius: 9px; font-size: 14px; font-weight: 600; padding: 6px 10px; min-height: 0;
 }}
-QLabel#statusBadge[state="busy"] {{
-    background-color: {t['warn']};
-    color: {t['bg']};
-}}
-QLabel#statusBadge[state="error"] {{
-    background-color: {t['danger']};
-    color: white;
-}}
+QPushButton#primaryAction {{ color: white; border: 1px solid #2766de;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #3c7bff, stop:1 #2363ea); }}
+QPushButton#primaryAction:hover {{ background: #2765e7; }}
+QPushButton#stopAction {{ color: white; border: 1px solid #d64752; background: #df505c; }}
+QPushButton#stopAction:hover {{ background: #cd4451; }}
+QPushButton#stopAction:disabled {{ background: #b47980; border: none; }}
+QPushButton#secondaryAction {{ background: {t['bg']}; border: 1px solid {t['border']}; }}
+QPushButton#secondaryAction:hover:enabled {{ background: {t['surface']}; }}
+QFrame#speechFooter {{ background: {t['surface']}; border-top: 1px solid {t['border']}; }}
+QLabel#speechCost {{ font-size: 13px; font-weight: 600; }}
+QLabel#feedback {{ font-size: 12px; padding: 4px; border-radius: 6px; color: {t['text_muted']}; }}
+QLabel#feedback[error="true"] {{ color: {t['danger']}; background: {t['error_bg']}; }}
 
 QGroupBox {{
     border: 1px solid {t['border']};
