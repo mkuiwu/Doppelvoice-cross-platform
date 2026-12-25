@@ -105,10 +105,12 @@ jobs:
             gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
               gh release create "$GITHUB_REF_NAME" --generate-notes
           fi
-          gh release upload "$GITHUB_REF_NAME" \
+          for asset in \
             dist/Doppelvoice-macOS-*.zip \
-            dist/Doppelvoice-macOS-*.sha256 \
+            dist/Doppelvoice-macOS-*.zip.sha256 \
             dist/Doppelvoice-macOS-*.dmg \
             dist/Doppelvoice-macOS-*.dmg.sha256 \
-            dist/Doppelvoice-macOS-*.build-info.txt \
-            --clobber
+            dist/Doppelvoice-macOS-*.build-info.txt; do
+            [[ -f "$asset" ]] || { echo "Missing release asset: $asset" >&2; exit 1; }
+            gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
+          done
