@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['ci-*', 'v*']
 
 permissions:
   contents: write
@@ -90,6 +90,8 @@ jobs:
           path: |
             dist/Doppelvoice-macOS-*.zip
             dist/Doppelvoice-macOS-*.sha256
+            dist/Doppelvoice-macOS-*.dmg
+            dist/Doppelvoice-macOS-*.dmg.sha256
             dist/Doppelvoice-macOS-*.build-info.txt
       - name: Publish GitHub Release asset
         if: startsWith(github.ref, 'refs/tags/v')
@@ -100,5 +102,7 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" \
             dist/Doppelvoice-macOS-*.zip \
             dist/Doppelvoice-macOS-*.sha256 \
+            dist/Doppelvoice-macOS-*.dmg \
+            dist/Doppelvoice-macOS-*.dmg.sha256 \
             dist/Doppelvoice-macOS-*.build-info.txt \
             --clobber

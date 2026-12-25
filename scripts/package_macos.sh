@@ -15,11 +15,12 @@ ARCH=$(uname -m)
 DIST_DIR="$ROOT/dist"
 APP="$DIST_DIR/Doppelvoice.app"
 ARCHIVE="$DIST_DIR/Doppelvoice-macOS-${ARCH}.zip"
+DMG="$DIST_DIR/Doppelvoice-macOS-${ARCH}.dmg"
 
 export APP_VERSION APP_BUILD
 export MACOS_BUNDLE_IDENTIFIER="${MACOS_BUNDLE_IDENTIFIER:-com.mkuiwu.doppelvoice}"
 
-rm -rf "$ROOT/build/macos" "$APP" "$ARCHIVE"
+rm -rf "$ROOT/build/macos" "$APP" "$ARCHIVE" "$DMG"
 mkdir -p "$DIST_DIR"
 "$PYTHON" -m PyInstaller --clean --noconfirm \
     --distpath "$DIST_DIR" --workpath "$ROOT/build/macos" \
@@ -37,6 +38,8 @@ fi
 
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ARCHIVE"
 shasum -a 256 "$ARCHIVE" | tee "$ARCHIVE.sha256"
+hdiutil create -volname "Doppelvoice" -srcfolder "$APP" -ov -format UDZO "$DMG" >/dev/null
+shasum -a 256 "$DMG" | tee "$DMG.sha256"
 printf 'bundle_id=%s\nversion=%s\nbuild=%s\narch=%s\n' \
     "$MACOS_BUNDLE_IDENTIFIER" "$APP_VERSION" "$APP_BUILD" "$ARCH" \
     > "$DIST_DIR/Doppelvoice-macOS-${ARCH}.build-info.txt"

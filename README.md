@@ -69,7 +69,8 @@ python3.12 -m venv .venv
 
 - Pull Request：在 macOS runner 上安装依赖并运行测试；
 - 推送 `main`：构建 `Doppelvoice.app` 和 macOS ZIP，并保存为 Actions artifact；
-- 推送 `v*` 标签：额外上传到 GitHub Release；
+- 推送 `ci-*` 标签：生成未签名 ZIP/DMG 测试包并保存为 Actions artifact；
+- 推送 `v*` 标签：使用固定签名身份后上传到 GitHub Release；
 - App 固定使用 `com.mkuiwu.doppelvoice` Bundle ID，后续接入同一签名身份时不会因版本号变化而更换应用身份。
 
 当前没有 Apple Developer 证书时，流水线会生成未签名的开发包，首次打开需要在系统设置中手动允许。要面向外部用户稳定分发，请在仓库 Secrets 配置同一份 `Developer ID Application` 证书、证书密码、钥匙串密码和 `MACOS_SIGNING_IDENTITY`；流水线会对嵌套 Mach-O 文件和 App bundle 使用同一签名身份，并在签名失败时阻止发布。Apple 公证可在之后增加，不会改变构建入口或 Bundle ID。
