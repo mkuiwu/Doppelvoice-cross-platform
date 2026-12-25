@@ -41,7 +41,7 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "grpcio-tools>=1.60",  # 重新生成 *_pb2.py 才需要
-    "pyinstaller>=6.0",    # 打 Windows .exe 才需要
+    "pyinstaller>=6.0",    # Windows .exe 与 macOS .app 打包
 ]
 
 [project.urls]

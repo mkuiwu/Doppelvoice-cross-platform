@@ -1,0 +1,104 @@
+name: macOS package
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-mac.txt pytest
+      - name: Run tests
+        run: python -m pytest -q
+
+  package:
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install package dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-mac.txt pyinstaller
+      - name: Import stable signing certificate when configured
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MACOS_CERTIFICATE_P12_BASE64:-}" ]]; then
+            echo "No certificate secret configured; continuing with unsigned artifact."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/doppelvoice-signing.keychain-db"
+          security create-keychain -p "$MACOS_KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$MACOS_KEYCHAIN_PASSWORD" "$keychain"
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -s "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: \
+            -s -k "$MACOS_KEYCHAIN_PASSWORD" "$keychain"
+      - name: Require stable signing for tagged releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          [[ -n "${MACOS_CERTIFICATE_P12_BASE64:-}" ]] || {
+            echo "Tagged releases require MACOS_CERTIFICATE_P12_BASE64." >&2
+            exit 1
+          }
+          [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]] || {
+            echo "Tagged releases require MACOS_SIGNING_IDENTITY." >&2
+            exit 1
+          }
+      - name: Build and package app
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_SIGNING_TIMESTAMP: '1'
+        run: |
+          ./scripts/package_macos.sh
+          ./scripts/verify_macos_bundle.sh dist/Doppelvoice.app
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: doppelvoice-macos-${{ runner.arch }}
+          path: |
+            dist/Doppelvoice-macOS-*.zip
+            dist/Doppelvoice-macOS-*.sha256
+            dist/Doppelvoice-macOS-*.build-info.txt
+      - name: Publish GitHub Release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" \
+            dist/Doppelvoice-macOS-*.zip \
+            dist/Doppelvoice-macOS-*.sha256 \
+            dist/Doppelvoice-macOS-*.build-info.txt \
+            --clobber
