@@ -8,10 +8,11 @@ import re
 from collections.abc import AsyncIterator
 
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from doppelvoice.config import AppConfig, QWEN_MODEL, QWEN_REGIONS, valid_workspace
 from doppelvoice.engine.base import TranslationEvent
+from doppelvoice.engine.connection import connection_error, service_error
 from doppelvoice.engine.usage import TokenUsage
 
 _AUDIO_LANGUAGES = frozenset(
@@ -25,6 +26,16 @@ class _DirectConnect(connect):
     # 旧版 websockets 可能携带 Authorization 跟随重定向；只允许选定工作空间的固定端点。
     def process_redirect(self, exc: Exception) -> Exception:
         return exc
+
+
+def _event_error(stage: str, event: object) -> Exception:
+    if not isinstance(event, dict):
+        return service_error(stage, detail=event)
+    error = event.get('error') or event
+    if not isinstance(error, dict):
+        return service_error(stage, detail=error)
+    code = error.get('code') or error.get('status_code') or error.get('type')
+    return service_error(stage, code, (error.get('type'), error.get('message'), error.get('status_code')))
 
 
 def _endpoint(cfg: AppConfig) -> str:
@@ -64,10 +75,7 @@ class QwenClient:
                 open_timeout=self.cfg.network.connect_timeout_s, close_timeout=5, max_size=4 * 1024 * 1024,
             )
         except InvalidStatus as exc:
-            code = exc.response.status_code
-            if code >= 500:
-                raise RuntimeError(f'千问服务暂时不可用（HTTP {code}）') from None
-            raise ValueError(f'千问握手失败（HTTP {code}），请检查地域、工作空间和密钥') from None
+            raise connection_error('千问连接握手', exc) from None
         self._subtitles.clear()
         self._total = None
 
@@ -87,24 +95,33 @@ class QwenClient:
     async def _send(self, event: dict) -> None:
         if self.ws is None:
             raise RuntimeError('千问尚未连接')
-        await asyncio.wait_for(self.ws.send(json.dumps(event)), self.cfg.network.session_timeout_s)
+        try:
+            await asyncio.wait_for(self.ws.send(json.dumps(event)), self.cfg.network.send_timeout_s)
+        except ConnectionClosed as exc:
+            raise connection_error('千问发送' if self._ready else '千问会话', exc) from None
 
     async def _recv(self) -> dict:
         if self.ws is None:
             raise RuntimeError('千问尚未连接')
-        data = json.loads(await self.ws.recv())
+        try:
+            data = json.loads(await self.ws.recv())
+        except ConnectionClosed as exc:
+            raise connection_error('千问会话接收', exc) from None
         if not isinstance(data, dict) or not isinstance(data.get('type'), str):
             raise RuntimeError('千问返回无效事件')
         return data
 
     async def _expect(self, expected: str) -> None:
-        data = await asyncio.wait_for(self._recv(), self.cfg.network.session_timeout_s)
+        data = await self._recv()
         if data['type'] != expected:
-            raise ValueError(f'千问未确认 {expected}，请检查密钥、工作空间及模型权限')
+            raise _event_error(f'千问会话握手未确认 {expected}', data)
         if data.get('session', {}).get('model', QWEN_MODEL) != QWEN_MODEL:
             raise ValueError('千问返回的会话模型不匹配')
 
     async def start_session(self) -> None:
+        await asyncio.wait_for(self._handshake(), self.cfg.network.session_timeout_s)
+
+    async def _handshake(self) -> None:
         await self._expect('session.created')
         await self._send({'type': 'session.update', 'session': self._session()})
         await self._expect('session.updated')
@@ -175,7 +192,8 @@ class QwenClient:
             if kind in ('error', _ASR + '.failed'):
                 self._ready = False
                 # 不把未受信任的服务端原文（可能含请求内容）写入错误日志或账本。
-                yield TranslationEvent(kind='error', message='千问语音识别失败' if stream == _ASR else '千问会话错误')
+                stage = '千问语音识别失败' if stream == _ASR else '千问会话错误'
+                yield TranslationEvent(kind='error', message=str(_event_error(stage, data)))
                 return
             if kind == 'response.audio.delta':
                 yield TranslationEvent(kind='audio', audio=base64.b64decode(data['delta'], validate=True))
@@ -190,5 +208,6 @@ class QwenClient:
                     yield TranslationEvent(kind='usage', usage=usage)
                 if response.get('status', 'completed') != 'completed':
                     self._ready = False
-                    yield TranslationEvent(kind='error', message='千问翻译未完成')
+                    detail = response.get('status_details') or response
+                    yield TranslationEvent(kind='error', message=str(_event_error('千问翻译未完成', detail)))
                     return

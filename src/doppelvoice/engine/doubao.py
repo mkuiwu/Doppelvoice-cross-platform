@@ -8,9 +8,11 @@ from urllib.parse import urlparse
 
 import websockets
 from loguru import logger
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from doppelvoice.engine.base import TranslationEvent
-from doppelvoice.engine.protocol import ast_pb, events_pb, STATUS_SUCCESS, EventType
+from doppelvoice.engine.connection import connection_error, service_error
+from doppelvoice.engine.protocol import ast_pb, STATUS_SUCCESS, EventType
 from doppelvoice.engine.usage import TokenUsage
 from doppelvoice.config import AppConfig
 
@@ -28,15 +30,12 @@ def _validate_ws_url(url: str) -> None:
     """拒绝 wss 之外的 scheme 和白名单外的 hostname。"""
     parsed = urlparse(url)
     if parsed.scheme != "wss":
-        raise ValueError(f"WS URL must use wss://, got scheme={parsed.scheme!r}")
+        raise ValueError("WS URL must use wss://")
     host = parsed.hostname or ""
     if host not in _ALLOWED_WS_HOSTS and not any(
         host.endswith("." + h) for h in _ALLOWED_WS_HOSTS
     ):
-        raise ValueError(
-            f"WS hostname {host!r} not in allowed list "
-            f"(set: {sorted(_ALLOWED_WS_HOSTS)})"
-        )
+        raise ValueError("WS hostname not in allowed list")
 
 
 class DoubaoClient:
@@ -69,20 +68,18 @@ class DoubaoClient:
             headers["X-Api-Access-Key"] = cred.access_key
         else:
             raise RuntimeError("缺少豆包同传密钥，无法建立连接。")
-        # 日志只记 hostname，不记完整 URL（已校验过；规避未来 query string 漏洗）
-        host = urlparse(self.cfg.network.ws_url).hostname
-        logger.info("Connecting to wss://{}", host)
-        self.ws = await asyncio.wait_for(
-            websockets.connect(
+        try:
+            self.ws = await websockets.connect(
                 self.cfg.network.ws_url,
                 additional_headers=headers,
                 max_size=_MAX_FRAME_BYTES,
                 ping_interval=20,
                 ping_timeout=30,
+                open_timeout=self.cfg.network.connect_timeout_s,
                 close_timeout=5,
-            ),
-            timeout=self.cfg.network.connect_timeout_s,
-        )
+            )
+        except InvalidStatus as exc:
+            raise connection_error('豆包连接握手', exc) from None
         logger.info("✓ ws open connection_id={}", self.connection_id)
 
     def _next_seq(self) -> int:
@@ -100,6 +97,9 @@ class DoubaoClient:
         self._sequence = 0
 
     async def start_session(self) -> None:
+        await asyncio.wait_for(self._handshake(), self.cfg.network.session_timeout_s)
+
+    async def _handshake(self) -> None:
         assert self.ws is not None
         self.session_id = str(uuid.uuid4())
         self._sequence = 0
@@ -107,35 +107,16 @@ class DoubaoClient:
         await self.ws.send(req.SerializeToString())
         logger.debug("sent StartSession session_id={}", self.session_id)
 
-        raw = await asyncio.wait_for(
-            self.ws.recv(), timeout=self.cfg.network.session_timeout_s + 5
-        )
+        raw = await self.ws.recv()
         resp = ast_pb.TranslateResponse()
         resp.ParseFromString(raw)
         if resp.response_meta.SessionID and resp.response_meta.SessionID != self.session_id:
-            raise RuntimeError('Unexpected session ID')
-        evt_name = EventType.Name(resp.event) if resp.event else "None"
-        logger.debug(
-            "first response: event={}({}) status={} msg={!r}",
-            evt_name, resp.event,
-            resp.response_meta.StatusCode if resp.HasField("response_meta") else None,
-            resp.response_meta.Message if resp.HasField("response_meta") else "",
-        )
-
-        if resp.event == EventType.SessionStarted:
-            logger.info("✓ SessionStarted id={}", self.session_id)
-            # 会话建立后，预构 send_audio 模板：4 个 source_audio 元数据字段全程不变
-            self._audio_req = self._build_audio_template()
-            return
-        if resp.event == EventType.SessionFailed:
-            raise RuntimeError(
-                f"SESSION_FAILED: code={resp.response_meta.StatusCode} "
-                f"msg={resp.response_meta.Message!r}"
-            )
-        raise RuntimeError(
-            f"unexpected first event={evt_name}({resp.event}) "
-            f"status={resp.response_meta.StatusCode if resp.HasField('response_meta') else None}"
-        )
+            raise RuntimeError('豆包返回的会话编号不匹配')
+        status = resp.response_meta.StatusCode
+        if resp.event != EventType.SessionStarted or status not in (0, STATUS_SUCCESS):
+            raise service_error('豆包会话握手', status, resp.response_meta.Message)
+        logger.info("SessionStarted id={}", self.session_id)
+        self._audio_req = self._build_audio_template()
 
     def _build_start_session(self) -> ast_pb.TranslateRequest:
         """对齐官方 ast_demo.py：format=wav, uid=did, 不设 platform。
@@ -193,7 +174,14 @@ class DoubaoClient:
             # 极少分支：start_session 之前就发音频；按老路径建包以保持鲁棒性
             self._audio_req = self._build_audio_template()
         self._audio_req.source_audio.binary_data = pcm_bytes
-        await self.ws.send(self._audio_req.SerializeToString())
+        await self._send(self._audio_req.SerializeToString())
+
+    async def _send(self, data: bytes) -> None:
+        assert self.ws is not None
+        try:
+            await asyncio.wait_for(self.ws.send(data), self.cfg.network.send_timeout_s)
+        except ConnectionClosed as exc:
+            raise connection_error('豆包会话发送', exc) from None
 
     async def finish_session(self) -> None:
         if self.ws is None or not self.session_id:
@@ -201,26 +189,23 @@ class DoubaoClient:
         req = ast_pb.TranslateRequest()
         self._fill_request_meta(req.request_meta)
         req.event = EventType.FinishSession
-        try:
-            await self.ws.send(req.SerializeToString())
-            logger.debug("sent FinishSession")
-        except Exception as e:
-            logger.warning(f"finish_session send failed: {e}")
+        await self._send(req.SerializeToString())
+        logger.debug("sent FinishSession")
 
     async def close(self) -> None:
         if self.ws is None:
             return
+        ws, self.ws = self.ws, None
         try:
-            await self.ws.close()
-        except Exception as e:
-            logger.debug(f"ws close: {e}")
-        self.ws = None
+            await ws.close()
+        except Exception:
+            logger.debug('WebSocket close failed')
 
     # ── 接收事件流 ──
     async def iter_events(self) -> AsyncIterator[TranslationEvent]:
         """
         正常结束：收到 SessionFinished/SessionFailed 或调用方 break。
-        异常断链：重新抛出 ConnectionClosedError 让上层决定是否重连（区别于正常退出）。
+        异常断链：只交给上层安全错误，绝不自动重发音频。
         """
         assert self.ws is not None
         try:
@@ -235,19 +220,14 @@ class DoubaoClient:
                 try:
                     resp = ast_pb.TranslateResponse()
                     resp.ParseFromString(raw)
-                except Exception as e:
-                    logger.warning(f"protobuf decode failed: {e}")
+                except Exception:
+                    logger.warning('Protobuf decode failed')
                     continue
                 ev = self._classify(resp)
                 if ev is not None:
                     yield ev
-        except websockets.ConnectionClosedOK as e:
-            # 干净关闭（服务端主动 1000）也视为异常：我们期望 FinishSession 后再关
-            logger.warning(f"ws closed cleanly (code={e.code}) — 视为断链触发重连")
-            raise
-        except websockets.ConnectionClosedError as e:
-            logger.warning(f"ws closed with error: code={e.code} reason={e.reason!r}")
-            raise
+        except ConnectionClosed as exc:
+            raise connection_error('豆包会话接收', exc) from None
 
     def _classify(self, resp: "ast_pb.TranslateResponse") -> Optional[TranslationEvent]:
         status = resp.response_meta.StatusCode if resp.HasField("response_meta") else 0
@@ -255,24 +235,14 @@ class DoubaoClient:
         e = resp.event
 
         # 错误码（非 0 / 非 20000000）
-        if status and status != STATUS_SUCCESS:
-            return TranslationEvent(
-                kind="error", raw_event=e, status_code=status, message=message
-            )
+        if status not in (0, STATUS_SUCCESS) or e in (EventType.SessionFailed, EventType.SessionCanceled):
+            safe = service_error('豆包会话错误', status, message)
+            return TranslationEvent(kind='error', raw_event=e, status_code=status, message=str(safe))
 
         if e == EventType.SessionStarted:
             return TranslationEvent(kind="session_started", raw_event=e)
         if e == EventType.SessionFinished:
             return TranslationEvent(kind="session_finished", raw_event=e)
-        if e == EventType.SessionFailed:
-            return TranslationEvent(
-                kind="error", raw_event=e, status_code=status, message=message or "SessionFailed"
-            )
-        if e == EventType.SessionCanceled:
-            # 官方 demo 把 SessionCanceled 也当终态失败处理
-            return TranslationEvent(
-                kind="error", raw_event=e, status_code=status, message=message or "SessionCanceled"
-            )
 
         # 源语字幕
         if e in (EventType.SourceSubtitleStart, EventType.SourceSubtitleResponse, EventType.SourceSubtitleEnd):

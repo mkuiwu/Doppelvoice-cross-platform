@@ -1,11 +1,10 @@
-"""离线接入回归，不访问真实钥匙串、麦克风或网络。"""
+"""离线接入回归，不访问真实凭据、麦克风或网络。"""
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from doppelvoice import keychain
 from doppelvoice.config import AppConfig, Credentials
 from doppelvoice.engine import warm
 from doppelvoice.engine.doubao import DoubaoClient, TranslationEvent
@@ -14,19 +13,9 @@ from doppelvoice.engine.protocol import EventType, ast_pb
 from doppelvoice.engine.usage import TokenUsage
 
 
-def test_keychain_exact_match_and_no_plaintext_repr(monkeypatch):
-    run = Mock(return_value=SimpleNamespace(returncode=0, stdout=b'fake-test-key\n'))
-    monkeypatch.setattr(keychain, 'sys', SimpleNamespace(platform='darwin'))
-    monkeypatch.setattr(keychain.subprocess, 'run', run)
-    cred = keychain.mac_credentials()
-    assert cred.api_key == 'fake-test-key' and cred.api_key not in repr(cred)
-    assert run.call_args.args[0][2:7] == ['-s', 'doubao-同传', '-a', 'voicemodel', '-w']
-    run.return_value.returncode = 1
-    assert keychain.mac_credentials() is None
-    run.reset_mock()
-    monkeypatch.setattr(keychain, 'sys', SimpleNamespace(platform='win32'))
-    assert keychain.mac_credentials() is None
-    run.assert_not_called()
+def test_no_plaintext_repr():
+    cred = Credentials(api_key='fake-test-key', app_key='fake-app', access_key='fake-access')
+    assert 'fake-' not in repr(cred) and 'fake-' not in repr(AppConfig(cred))
 
 
 def test_protobuf_usage_distinguishes_missing_and_zero():

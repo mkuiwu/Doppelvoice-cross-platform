@@ -1,0 +1,16 @@
+Doppelvoice (声亦)
+Copyright (c) 2026 Doppelvoice contributors. Released under GPL-3.0-only.
+
+This project is derived in part from Tianqi-Bu/Doppelvoice and prior Doppelvoice
+contributions distributed under the MIT License. The original MIT copyright and
+permission notice is preserved verbatim in LICENSE-MIT.txt, as required by that
+license, while the combined work is distributed under GPL-3.0 (LICENSE).
+
+macOS builds bundle unmodified, officially signed and notarized Adelvo Audio
+Drivers 2.0.1 installation and uninstallation packages (GPL-3.0, based on BlackHole,
+GPL-3.0, Copyright (c) Existential Audio Inc.). Corresponding source and build
+scripts for those drivers are bundled beside the packages under
+src/doppelvoice/resources/drivers/ (and inside the app bundle under
+Contents/Resources/doppelvoice/resources/drivers/), with provenance and exact
+hashes in SOURCE-NOTICE.md. BlackHole and MixDesk X names and trademarks belong to
+their respective owners.

@@ -70,14 +70,15 @@ def test_translated_output_only_saved_when_explicitly_enabled(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='AppKit only')
-def test_native_home_and_draft_isolation(monkeypatch):
+def test_native_home_and_draft_isolation(monkeypatch, tmp_path):
     import AppKit as A
     import objc
     from doppelvoice import mac
     A.NSApplication.sharedApplication()
     cfg = AppConfig(Credentials(api_key='fake-A'), warm=False)
     monkeypatch.setattr(mac, 'microphone_permission', lambda: '模拟')
-    monkeypatch.setattr(mac, 'mac_credentials', lambda provider: None)
+    store = mac.CredentialStore(tmp_path / 'keys')
+    monkeypatch.setattr(mac, 'CredentialStore', lambda: store)
     monkeypatch.setattr(mac, 'select_provider', lambda c, p: Credentials(provider=p))
     monkeypatch.setattr(AppConfig, 'load', staticmethod(lambda **kwargs: cfg))
     monkeypatch.setattr(mac_session.PressController, 'prepare', Mock())
@@ -88,19 +89,19 @@ def test_native_home_and_draft_isolation(monkeypatch):
         panel.build()
     s = panel.session
     try:
-        panel._key_result.put(panel._key_result.get(timeout=2))
-        panel._poll_keychain()
         draft = panel.preferences()
         draft['provider'] = 'qwen'
         draft['profiles']['qwen'] = Credentials(provider='qwen', workspace='ws-demo', api_key='fake-B')
         with pytest.raises(OSError):
             panel.save_preferences(draft)
         assert panel.cfg.provider == 'doubao' and not panel._profiles['qwen'].ready
+        assert store.load() == {}
         write.side_effect = None
         with patch.dict(os.environ, {}):
             panel.save_preferences(draft)
         assert 'fake-B' not in str(write.call_args) and 'fake-A' not in str(write.call_args)
         assert panel.cfg.provider == 'qwen' and panel._can_translate()
+        assert store.load()['qwen'] == panel.cfg.credentials
         for mode, expected in [('idle', '开始翻译'), ('manual', '停止翻译'),
                                ('passthrough', '停止直通'), ('selfcheck', '取消自检')]:
             with objc.autorelease_pool():
@@ -118,4 +119,6 @@ def test_native_home_and_draft_isolation(monkeypatch):
     finally:
         s.mode = 'idle'
         s.close()
+        panel.meeting.close()
+        panel.captions.close()
         panel.window.close()

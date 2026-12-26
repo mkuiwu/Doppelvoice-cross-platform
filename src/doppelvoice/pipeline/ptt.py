@@ -1,4 +1,4 @@
-"""跨平台按住说话：一次按键对应一次采集、一次会话，不重连。"""
+"""一次按键只上传一次；仅在尚未上传音频的建连阶段容许重试。"""
 from __future__ import annotations
 
 import asyncio
@@ -16,12 +16,13 @@ from doppelvoice.audio.playback import RoutedPlayback
 from doppelvoice.audio.routing import monitor
 from doppelvoice.config import AppConfig, AudioConfig
 from doppelvoice.engine.base import TranslationClient, TranslationEvent
+from doppelvoice.engine.connection import open_session
 from doppelvoice.engine.factory import create_client, session_config
 from doppelvoice.engine.warm import WarmConnection
 from doppelvoice.pipeline.raw import is_virtual_device, validate_route
+from doppelvoice.pipeline.timing import StreamProgress, run_until_stopped, timed, upload
 
 _CAPTURE_MS = 20  # 缩小松键时未交付的最后一个硬件块；上行仍按 80ms 组包。
-_TAIL_TIMEOUT = 15.0
 
 
 def _devices(audio: AudioConfig) -> tuple[DeviceInfo, DeviceInfo]:
@@ -30,7 +31,7 @@ def _devices(audio: AudioConfig) -> tuple[DeviceInfo, DeviceInfo]:
     else:
         output = find_device(audio.output_device, need_output=True) if audio.output_device else None
     if not output:
-        raise RuntimeError("未找到所选虚拟输出设备，请检查 CABLE Input 或 BlackHole 2ch")
+        raise RuntimeError("未找到所选虚拟输出设备，请检查 MixDesk X WebRTC、BlackHole 2ch 或 CABLE Input")
     if audio.input_device:
         mic = find_device(audio.input_device, need_input=True)
     else:
@@ -55,7 +56,7 @@ async def _send(client: TranslationClient, chunks: asyncio.Queue[bytes], first: 
     done = False
     while not done or packet:
         while len(packet) < packet_size and not done:
-            chunk = await asyncio.wait_for(chunks.get(), timeout=3)
+            chunk = await timed(chunks.get(), cfg.audio.capture_timeout_s, '麦克风采集超时，请检查输入设备。')
             if chunk:
                 packet.extend(chunk)
             else:
@@ -68,24 +69,24 @@ async def _send(client: TranslationClient, chunks: asyncio.Queue[bytes], first: 
         next_send = loop.time() + len(payload) / bytes_per_second
         if cfg.audio.stats is not None:
             cfg.audio.stats.mark_send()
-        await asyncio.wait_for(client.send_audio(payload), timeout=5)
+        await upload(client, payload, cfg.network)
         sent += len(payload)
         if cfg.audio.stats is not None:
             cfg.audio.stats.sent = sent
     finishing.set()
-    await asyncio.wait_for(client.finish_session(), timeout=5)
     return sent / bytes_per_second
 
 
 async def _receive(client: TranslationClient, playback: RoutedPlayback, cfg: AppConfig,
-                   finishing: asyncio.Event, on_event: Callable[[TranslationEvent], None]) -> float:
+                   finishing: asyncio.Event, on_event: Callable[[TranslationEvent], None],
+                   progress: StreamProgress) -> float:
     decoder = OggOpusDecoder() if cfg.audio.output_format == "ogg_opus" else None
     rate = playback.device_sample_rate if decoder else cfg.audio.output_sample_rate
     with translated_wav(cfg, rate) as save:
-        return await _receive_stream(client, playback, cfg, finishing, on_event, decoder, save)
+        return await _receive_stream(client, playback, cfg, finishing, on_event, decoder, save, progress)
 
 
-async def _receive_stream(client, playback, cfg, finishing, on_event, decoder, save) -> float:
+async def _receive_stream(client, playback, cfg, finishing, on_event, decoder, save, progress) -> float:
     seconds = 0.0
 
     def add_duration(duration: float):
@@ -95,6 +96,7 @@ async def _receive_stream(client, playback, cfg, finishing, on_event, decoder, s
             cfg.audio.stats.add_decoded(duration)
 
     async for ev in client.iter_events():
+        progress.observe(ev)
         if ev.kind == "error":
             raise RuntimeError(f"{cfg.provider} 同传错误 {ev.status_code or ''}: {ev.message}")
         if ev.kind == "audio" and ev.audio:
@@ -138,21 +140,25 @@ async def run_press(cfg: AppConfig, released: asyncio.Event,
     if cfg.audio.channels != 1 or cfg.audio.bits != 16:
         raise ValueError("按住说话需要 16 位单声道采集")
     mic, output = _devices(cfg.audio)
-    # 最多缓冲 25 秒（默认连接与会话握手超时之和为 20 秒）。
-    chunks: asyncio.Queue[bytes] = asyncio.Queue(maxsize=25_000 // _CAPTURE_MS)
+    # Preserve the first words throughout the bounded startup window.
+    chunks: asyncio.Queue[bytes] = asyncio.Queue(maxsize=int(cfg.network.startup_timeout_s * 1000 / _CAPTURE_MS) + 2)
     capture_cfg = replace(cfg.audio, chunk_ms=_CAPTURE_MS, silence_rms_threshold=0.0)
     capture = MicCapture(capture_cfg, chunks, asyncio.get_running_loop())
     playback = RoutedPlayback(cfg.audio)
-    client = None if warm else create_client(cfg)
+    client = None
     tasks: list[asyncio.Task] = []
 
     async def stop_on_release() -> None:
         await released.wait()
-        await capture.finish()
+        await timed(capture.finish(), cfg.audio.capture_timeout_s, '麦克风采集停止超时。')
         await chunks.put(b"")
 
-    try:
-        playback.start(output)
+    async def translate():
+        nonlocal client
+        try:
+            playback.start(output)
+        except (OSError, sd.PortAudioError) as exc:
+            raise RuntimeError('播放设备打开失败，请检查虚拟麦和耳机。') from exc
         await asyncio.sleep(0)  # 处理设备打开期间从 UI 线程投递的松键通知
         if released.is_set():
             return 0.0, 0.0
@@ -163,30 +169,23 @@ async def run_press(cfg: AppConfig, released: asyncio.Event,
         on_event(TranslationEvent(kind="capture_started"))
         stopper = asyncio.create_task(stop_on_release())
         tasks.append(stopper)
-        try:
-            first = await asyncio.wait_for(chunks.get(), timeout=3)
-        except asyncio.TimeoutError as exc:
-            raise RuntimeError('麦克风未返回音频帧，请检查输入设备或权限') from exc
+        first = await timed(chunks.get(), cfg.audio.capture_timeout_s, '麦克风采集超时，请检查输入设备或权限。')
         if not first:
             return 0.0, 0.0
 
         if cfg.audio.stats is not None:
             cfg.audio.stats.stage = 'connecting'
-        if warm:
-            client = await warm.start(cfg)
-        else:
-            await client.connect()
-            await client.start_session()
+        client = await warm.start(cfg) if warm else await open_session(cfg, create_client)
         if cfg.audio.stats is not None:
             cfg.audio.stats.stage = 'connected'
         on_event(TranslationEvent(kind="session_started"))
         finishing = asyncio.Event()
-        receiver = asyncio.create_task(_receive(client, playback, cfg, finishing, on_event))
+        progress = StreamProgress(cfg)
+        receiver = asyncio.create_task(_receive(client, playback, cfg, finishing, on_event, progress))
 
         async def send_and_finish() -> float:
             duration = await _send(client, chunks, first, cfg, finishing)
-            # 只限制尾音等待时间，不把按住时间或建连期间缓存的补发时间算进去。
-            await asyncio.wait_for(asyncio.shield(receiver), timeout=_TAIL_TIMEOUT)
+            await progress.finish(client, receiver)
             return duration
 
         sender = asyncio.create_task(send_and_finish())
@@ -198,8 +197,9 @@ async def run_press(cfg: AppConfig, released: asyncio.Event,
             warm.keep(client)
             client = None
         return input_s, output_s
-    except asyncio.TimeoutError as exc:
-        raise TimeoutError(str(exc) or "同传会话超时，请检查网络和音频设备") from exc
+
+    try:
+        return await run_until_stopped(translate(), released, cfg.network.tail_limit_s)
     finally:
         capture.stop()
         for task in tasks:

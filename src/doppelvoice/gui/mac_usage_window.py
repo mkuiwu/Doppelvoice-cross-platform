@@ -13,7 +13,7 @@ from doppelvoice.gui.usage_history import PROVIDER_FILTERS, RunRecord, UsageLedg
 _WIDTH, _HEIGHT = 1178, 672
 _PAGE_SIZE = 4
 _PERIODS = ('今天', '近 7 天', '本月', '全部')
-_MODES = {'translation': '同声传译', 'raw': '原声直通', 'preview': '原声试听',
+_MODES = {'translation': '同声传译', 'captions': '会议字幕', 'raw': '原声直通', 'preview': '原声试听',
           'check': '测试连接', 'selfcheck': '录音自检', 'tone': '测试音'}
 _STATUS = {'success': '成功', 'no_output': '未输出', 'cancelled': '已取消',
            'authenticated': '鉴权成功', 'error': '失败'}
@@ -79,6 +79,10 @@ def _status_color(row):
             'error': _RED}.get(row.status, _MUTED)
 
 
+def _status_text(row):
+    return '● ' + (row.failure_label or _STATUS.get(row.status, row.status))
+
+
 def _steps(row: RunRecord):
     """Recorded/decoded audio is evidence of data, not proof of audible playback."""
     if row.mode == 'check':
@@ -87,6 +91,12 @@ def _steps(row: RunRecord):
     if row.mode == 'tone':
         return [('发送测试音', row.output_device or '虚拟麦克风', _status_color(row))]
     captured = row.recorded_seconds or row.raw_seconds
+    if row.mode == 'captions':
+        return [('应用音频', row.input_device or '指定应用', _BLUE),
+                ('音频已上传' if row.sent_bytes else '没有上传记录', _duration(captured),
+                 _GREEN if row.sent_bytes else _MUTED),
+                ('已收到字幕' if row.status == 'success' else row.failure_label or '字幕会话结束', row.service_label,
+                 _status_color(row)), ('仅文字输出', '不播放译音，不使用麦克风', _BLUE)]
     steps = [('麦克风已采集' if captured else '没有采集记录',
               f'{_duration(captured)} · {row.input_device or "未记录输入设备"}', _GREEN if captured else _MUTED)]
     if row.provider == 'local':
@@ -94,11 +104,14 @@ def _steps(row: RunRecord):
     else:
         steps.append(('音频已上传' if row.sent_bytes else '没有上传记录',
                       row.service_label, _GREEN if row.sent_bytes else _MUTED))
-        received = row.received_bytes or row.output_seconds
+        received = row.received_audio
+        duration = _duration(row.output_seconds) if row.output_seconds else '未记录解码时长'
         steps.append(('已收到译音' if received else '未收到译音',
-                      f'{_duration(row.output_seconds)} · {row.direction or "译音"}' if received else '未记录返回音频',
+                      f'{duration} · {row.direction or "译音"}' if received else '未记录返回音频',
                       _GREEN if received else _AMBER))
-    if not row.output_seconds and row.mode == 'translation':
+    if row.failure_label == '播放失败':
+        steps.append(('本地播放失败', row.output_device or '请检查输出设备', _RED))
+    elif not row.output_seconds and row.mode == 'translation':
         steps.append(('没有可播放的音频', '未记录解码输出', _MUTED))
     else:
         steps.append(('输出设备', row.output_device or '未记录输出设备', _MUTED))
@@ -107,7 +120,7 @@ def _steps(row: RunRecord):
 
 def _note(row):
     if row.error:
-        return str(row.error), _RED
+        return row.failure_message, _RED
     if row.provider == 'local':
         return '仅本机处理，不产生翻译费用。', _BLUE
     if row.mode == 'check':
@@ -115,6 +128,8 @@ def _note(row):
     if row.cost_unknown:
         return '缺少用量和估算依据，本次费用未知，未计入合计。', _AMBER
     if row.status == 'no_output' and row.sent_bytes:
+        if row.mode == 'captions':
+            return '已上传应用音频，未收到字幕也可能计费。', _AMBER
         return '已上传音频，即使没有译音也可能计费。请尝试说一个完整短句。', _AMBER
     if row.estimated_cost:
         return '估算部分按音频时长计算，不含文本费用，实际扣费以账单为准。', _AMBER
@@ -362,9 +377,11 @@ class MacUsageWindowController(A.NSObject):
         total = fsum(r.cost for r in priced)
         estimated = fsum(r.estimated_cost for r in priced)
         confirmed = fsum(r.confirmed_cost for r in priced)
-        duration = fsum(r.recorded_seconds for r in rows if r.mode == 'translation')
+        duration = fsum(r.recorded_seconds for r in rows if r.mode in ('translation', 'captions'))
+        captions = [r for r in priced if r.mode == 'captions']
         stats = [(_money(total) if priced or not rows else '—', f'按回报折算 {_money(confirmed)}'),
-                 (_duration(duration), '按翻译输入时长统计'),
+                 (_duration(duration), f'其中字幕 {_money(fsum(r.cost for r in captions))}'
+                  if captions else '按翻译输入时长统计'),
                  (f'{len(rows)} 次', f'未计入 {unknown} 笔未知或外币' if unknown else '含所选范围内所有运行'),
                  (_money(estimated), '估算未含文本费用')]
         for (field, hint), (value, desc) in zip(self.cards, stats):
@@ -396,9 +413,11 @@ class MacUsageWindowController(A.NSObject):
             badge.setFillColor_(_color(_TINT[status]))
             cells[2].setTextColor_(_color(status))
             name = _MODES.get(r.mode, r.mode) if r.provider == 'local' else r.provider_name
+            if r.mode == 'captions':
+                name += '·字幕'
             shown = dt.strftime('%H:%M:%S') if dt.date() == date.today() else dt.strftime('%m/%d %H:%M')
             source = {'按时长估算': '估算', '按回报折算': '回报'}.get(r.cost_source, r.cost_source)
-            values = (shown, name, '● ' + _STATUS.get(r.status, r.status),
+            values = (shown, name, _status_text(r),
                       _duration(r.recorded_seconds or r.raw_seconds) if r.recorded_seconds or r.raw_seconds else '—',
                       _duration(r.output_seconds) if r.output_seconds else '—',
                       '免费' if r.provider == 'local' and not r.cost else r.cost_label, source)
@@ -417,7 +436,7 @@ class MacUsageWindowController(A.NSObject):
         shade = _status_color(row)
         self.badge.setFillColor_(_color(_TINT[shade]))
         self.status.setTextColor_(_color(shade))
-        self.status.setStringValue_('● ' + _STATUS.get(row.status, row.status))
+        self.status.setStringValue_(_status_text(row))
         self.avatar.setFillColor_(_color(0xEDE8FF if row.provider == 'qwen' else _TINT[_BLUE]))
         self.symbol.setTextColor_(_color(0x714BE0 if row.provider == 'qwen' else _BLUE))
         self.symbol.setStringValue_({'qwen': 'Q', 'doubao': '豆', 'local': '声'}.get(row.provider, '译'))

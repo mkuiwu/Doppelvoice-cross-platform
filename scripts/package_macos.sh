@@ -12,7 +12,8 @@ PY
 )}
 APP_BUILD=${APP_BUILD:-${GITHUB_RUN_NUMBER:-$APP_VERSION}}
 ARCH=$(uname -m)
-DIST_DIR="$ROOT/dist"
+DIST_DIR="${DIST_DIR:-$ROOT/dist}"
+WORK_DIR="${WORK_DIR:-$ROOT/build/macos}"
 APP="$DIST_DIR/Doppelvoice.app"
 ARCHIVE="$DIST_DIR/Doppelvoice-macOS-${ARCH}.zip"
 DMG="$DIST_DIR/Doppelvoice-macOS-${ARCH}.dmg"
@@ -20,14 +21,16 @@ DMG="$DIST_DIR/Doppelvoice-macOS-${ARCH}.dmg"
 export APP_VERSION APP_BUILD
 export MACOS_BUNDLE_IDENTIFIER="${MACOS_BUNDLE_IDENTIFIER:-com.mkuiwu.doppelvoice}"
 
-rm -rf "$ROOT/build/macos" "$APP" "$ARCHIVE" "$DMG"
+rm -rf "$WORK_DIR" "$APP" "$ARCHIVE" "$DMG"
 mkdir -p "$DIST_DIR"
 "$PYTHON" -m PyInstaller --clean --noconfirm \
-    --distpath "$DIST_DIR" --workpath "$ROOT/build/macos" \
+    --distpath "$DIST_DIR" --workpath "$WORK_DIR" \
     "$ROOT/doppelvoice-macos.spec"
 [[ -d "$APP" ]] || { echo "PyInstaller did not produce $APP" >&2; exit 1; }
 
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
+cp "$ROOT/LICENSE-MIT.txt" "$APP/Contents/Resources/LICENSE-MIT.txt"
+cp "$ROOT/NOTICE" "$APP/Contents/Resources/NOTICE"
 cp "$ROOT/THIRD_PARTY_LICENSES.md" "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
 
 if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then

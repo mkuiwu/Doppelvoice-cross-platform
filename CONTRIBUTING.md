@@ -27,6 +27,25 @@ Coverage:
 
 The `examples/probe_*.py` scripts are interactive E2E probes that hit the live API and need a working microphone (and credentials).
 
+## License and documentation screenshots
+
+By submitting a contribution you agree it is distributed under this repository's
+GPL-3.0-only licence. Keep original MIT notices in `LICENSE-MIT.txt` and third-party
+licence texts in `THIRD_PARTY_LICENSES.md` intact.
+
+The macOS README images in `docs/images/macos/` (`overview.png`, `audio.png`,
+`meeting.png`, `providers.png`, `captions.png`, `usage.png`) are rendered directly
+from the real AppKit view classes with synthetic sample data, never from live
+credentials, preferences or audio hardware. After changing macOS UI, regenerate
+and review them visually on macOS:
+
+```sh
+PYTHONPATH=src .venv/bin/python scripts/render_macos_docs_images.py
+```
+
+Keep image `alt` text and the italic caption beneath each image aligned with what
+is actually visible in that screenshot in `README.md` and `README.en.md`.
+
 ## Coding style
 
 - Python 3.10+

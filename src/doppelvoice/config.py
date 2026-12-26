@@ -17,6 +17,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field, replace
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -143,6 +144,11 @@ class AudioConfig:
     output_mode: str = 'meeting'  # meeting / local / both
     monitor_device: str | None = None  # 试听设备须按完整名称匹配，不回落到系统默认
     stats: AudioStats | None = field(default=None, repr=False, compare=False)  # 仅会话快照使用
+    restart_buffer_ms: int = 80
+    playback_warn_s: float = 3.0
+    playback_limit_s: float = 30.0
+    playback_grace_s: float = 5.0
+    capture_timeout_s: float = 5.0
 
     def __post_init__(self) -> None:
         if self.output_mode not in ('meeting', 'local', 'both'):
@@ -156,6 +162,12 @@ class AudioConfig:
             raise ValueError(f"chunk_ms must be > 0, got {self.chunk_ms}")
         if self.jitter_buffer_ms < 0:
             raise ValueError(f"jitter_buffer_ms must be >= 0, got {self.jitter_buffer_ms}")
+        if not all(isfinite(v) and v > 0 for v in (self.restart_buffer_ms, self.playback_warn_s,
+                self.playback_limit_s, self.playback_grace_s, self.capture_timeout_s)):
+            raise ValueError('Audio timing limits must be finite and positive')
+        if self.playback_warn_s > self.playback_limit_s or max(
+                self.jitter_buffer_ms, self.restart_buffer_ms) > self.playback_limit_s * 1000:
+            raise ValueError('Playback thresholds must fit inside the buffer')
         if self.channels not in (1, 2):
             raise ValueError(f"channels must be 1 or 2, got {self.channels}")
         if self.bits not in (16, 24, 32):
@@ -186,24 +198,22 @@ class TranslationConfig:
 @dataclass(frozen=True)
 class NetworkConfig:
     ws_url: str = "wss://openspeech.bytedance.com/api/v4/ast/v2/translate"
-    connect_timeout_s: float = 10.0
-    session_timeout_s: float = 5.0
+    connect_timeout_s: float = 15.0
+    session_timeout_s: float = 10.0
     reconnect_base_s: float = 1.0
-    reconnect_max_s: float = 30.0
-    reconnect_max_retries: int = 0                # 0 = 无限
+    reconnect_max_retries: int = 1  # Only before audio upload. Zero disables retry.
+    startup_timeout_s: float = 25.0
+    send_timeout_s: float = 10.0
+    tail_idle_s: float = 20.0
+    tail_limit_s: float = 60.0
 
     def __post_init__(self) -> None:
-        if self.connect_timeout_s <= 0:
-            raise ValueError(f"connect_timeout_s must be > 0, got {self.connect_timeout_s}")
-        if self.reconnect_base_s <= 0:
-            raise ValueError(f"reconnect_base_s must be > 0, got {self.reconnect_base_s}")
-        if self.reconnect_max_s < self.reconnect_base_s:
-            raise ValueError(
-                f"reconnect_max_s ({self.reconnect_max_s}) must be >= "
-                f"reconnect_base_s ({self.reconnect_base_s})"
-            )
-        if self.reconnect_max_retries < 0:
-            raise ValueError(f"reconnect_max_retries must be >= 0, got {self.reconnect_max_retries}")
+        if not all(isfinite(v) and v > 0 for v in (self.connect_timeout_s, self.session_timeout_s,
+                self.reconnect_base_s, self.startup_timeout_s, self.send_timeout_s, self.tail_idle_s,
+                self.tail_limit_s)):
+            raise ValueError('Network timing limits must be finite and positive')
+        if self.reconnect_max_retries not in (0, 1):
+            raise ValueError('Only one pre-upload retry is permitted')
 
 
 @dataclass

@@ -98,6 +98,66 @@ def test_distinct_currencies_and_reported_zero():
     assert usd.cost_label == 'USD 1.00000'
 
 
+@pytest.mark.parametrize('mode,error,expected', [
+    ('translation', '连接翻译服务超时', '连接超时'),
+    ('translation', '千问握手失败（HTTP 402）', '握手失败'),
+    ('translation', '发送音频超时', '发送超时'),
+    ('translation', '音频已发送，等待翻译结果超时，未自动重传。', '结果超时'),
+    ('translation', '等待译音超时', '译音超时'),
+    ('translation', '等待会话结束超时', '收尾超时'),
+    ('translation', '会话收尾超过总时限，已停止；部分结果可能不完整。', '收尾超时'),
+    ('translation', '等待译音播放完成超时', '播放失败'),
+    ('translation', '译音解码失败', '解码失败'),
+    ('translation', '同传会话超时，请检查网络和音频设备', '会话超时'),
+    ('translation', '麦克风未返回音频帧，请检查输入设备或权限', '采集失败'),
+    ('captions', '会议字幕握手超时', '握手超时'),
+    ('captions', '应用音频采集失败', '采集失败'),
+    ('captions', '会议字幕服务返回错误', '云端失败'),
+    ('captions', '千问翻译未完成：请检查账户余额、计费状态和可用配额', '云端失败'),
+    ('captions', '会议字幕等待译文超时', '译文超时'),
+    ('captions', '会议字幕收尾超时', '收尾超时'),
+])
+def test_failure_stage_preserves_original_error(mode, error, expected):
+    row = new_record(mode=mode, status='error', error=error, received_bytes=10)
+    assert row.failure_label == expected
+    assert error in row.failure_message
+    assert ('本地播放失败' in row.failure_message) == (expected == '播放失败')
+    assert row.to_dict()['error'] == error and 'failure_label' not in row.to_dict()
+
+
+def test_playback_before_return_does_not_claim_translated_audio():
+    row = new_record(mode='translation', status='error', error='播放设备无法打开')
+    assert row.failure_label == '播放失败' and not row.received_audio
+    assert '已返回' not in row.failure_message
+
+
+def test_press_error_shares_redacted_playback_diagnosis_and_retains_estimate(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from doppelvoice.config import AppConfig, Credentials
+    from doppelvoice.gui import mac_session
+
+    monkeypatch.setattr(mac_session, 'logger', Mock())
+    ledger = UsageLedger(tmp_path / 'synthetic.json')
+    ctrl = mac_session.PressController(ledger=ledger)
+    try:
+        ctrl._begin_run('translation', AppConfig(credentials=Credentials()))
+        ctrl.mode = 'finishing'
+        ctrl.stats.sent, ctrl.stats.received, ctrl.stats.decoded_seconds = 32000, 48000, 1.0
+        ctrl._future = Future()
+        ctrl._future.set_exception(RuntimeError('译音播放异常 token=fake-secret'))
+        ctrl.poll()
+        [row] = UsageLedger(ledger.path).records()
+        assert row.status == 'error' and row.output_seconds == 1.0
+        assert row.cost == row.estimated_cost > 0 and row.cost_source == '按时长估算'
+        assert ctrl.error == ctrl.message == row.failure_message
+        assert '译音已返回' in ctrl.error and '本地播放失败' in ctrl.error
+        assert 'fake-secret' not in ctrl.error + row.error
+    finally:
+        ctrl.close()
+
+
 def test_default_retention_and_explicit_limit(tmp_path):
     path = tmp_path / 'history.json'
     row = {'mode': 'translation', 'status': 'success', 'started_at': '2026-12-24T14:00:00+08:00', 'cost': 1}

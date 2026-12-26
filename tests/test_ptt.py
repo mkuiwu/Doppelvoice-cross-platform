@@ -167,16 +167,53 @@ def test_remote_error_stops_capture_without_retry(rig):
     rig.client.close.assert_awaited_once()
 
 
-def test_missing_terminal_event_times_out_and_cleans_up(rig, monkeypatch):
+def test_missing_terminal_event_times_out_and_cleans_up(rig):
     async def responses():
         await asyncio.Event().wait()
         yield TranslationEvent(kind="session_finished")
 
-    monkeypatch.setattr(ptt, "_TAIL_TIMEOUT", 0.01)
+    rig.cfg.network = replace(rig.cfg.network, tail_idle_s=.015)
     rig.client.start_session.side_effect = rig.released.set
     rig.client.iter_events = responses
-    with pytest.raises(TimeoutError, match="超时"):
+    with pytest.raises(TimeoutError, match='等待翻译结果超时'):
         asyncio.run(ptt.run_press(rig.cfg, rig.released, rig.observe))
     rig.client.finish_session.assert_awaited_once()
     rig.client.close.assert_awaited_once()
     rig.output_stream.close.assert_called_once()
+
+
+def test_slow_transcript_progress_extends_wait_without_resending(rig):
+    rig.cfg.credentials = Credentials(provider='qwen', api_key='fake', workspace='demo')
+    rig.cfg.network = replace(rig.cfg.network, tail_idle_s=.1, tail_limit_s=1)
+    rig.client.start_session.side_effect = rig.released.set
+    finished = asyncio.Event()
+    rig.client.finish_session.side_effect = finished.set
+
+    async def responses():
+        await finished.wait()
+        for i in range(5):
+            await asyncio.sleep(.03)
+            yield TranslationEvent('target_text', text=str(i))
+        yield TranslationEvent('session_finished')
+
+    rig.client.iter_events = responses
+    asyncio.run(ptt.run_press(rig.cfg, rig.released, rig.observe))
+    assert rig.events.count('target_text') == 5
+    rig.client.connect.assert_awaited_once()
+    rig.client.send_audio.assert_awaited_once()
+
+
+def test_no_second_attempt_after_upload_failure(rig):
+    rig.client.start_session.side_effect = rig.released.set
+    rig.client.send_audio.side_effect = ConnectionResetError()
+
+    async def responses():
+        await asyncio.Event().wait()
+        yield TranslationEvent('session_finished')
+
+    rig.client.iter_events = responses
+    with pytest.raises(ConnectionError, match='发送中断'):
+        asyncio.run(ptt.run_press(rig.cfg, rig.released, rig.observe))
+    rig.client.send_audio.assert_awaited_once()
+    rig.client.connect.assert_awaited_once()
+    rig.client.close.assert_awaited_once()

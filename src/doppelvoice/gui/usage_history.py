@@ -10,6 +10,7 @@ from typing import Any
 
 from doppelvoice.config import PROJECT_ROOT
 from doppelvoice.engine.usage import TokenUsage
+from doppelvoice.utils.log import safe_error_message
 
 PROVIDER_FILTERS = {'all': '全部服务商', 'doubao': '豆包', 'qwen': '千问', 'local': '本地'}
 _REGION_NAMES = {'cn-beijing': '北京', 'ap-southeast-1': '新加坡'}
@@ -62,8 +63,55 @@ class RunRecord:
         return ' · '.join(filter(None, (self.provider_name, self.model, region, self.direction, latency)))
 
     @property
+    def received_audio(self) -> bool:
+        # 旧版只有译音写入播放队列后才会报告溢出，有些记录没有时长。
+        return self.mode == 'translation' and bool(
+            self.received_bytes or self.output_seconds or self.first_audio_ms is not None
+            or '译音播放缓存溢出' in str(self.error) or '译音播放缓存超过' in str(self.error))
+
+    @property
+    def failure_label(self) -> str:
+        """按现有错误文本判断阶段；不改旧账本的状态或计费依据。"""
+        if self.status != 'error' or self.mode not in ('translation', 'captions', 'check'):
+            return ''
+        error = str(self.error)
+        # “等待译音播放完成超时”发生在本机，不能归到等待云端译音。
+        if self.mode == 'translation' and any(s in error for s in ('译音播放', '播放设备', '输出设备')):
+            return '播放失败'
+        suffix = '超时' if '超时' in error or '超过总时限' in error else '失败'
+        for stage, markers in (
+            ('采集', ('采集', '麦克风', '输入设备', '录制授权', '录制权限')),
+            ('解码', ('译音解码',)),
+            # “音频已发送，等待翻译结果超时”不能判为发送失败。
+            ('译音', ('等待译音',)),
+            ('译文', ('等待译文', '等待字幕')),
+            ('结果', ('等待翻译结果', '等待结果')),
+            ('收尾', ('等待会话结束', '收尾')),
+            ('握手', ('握手', 'SESSION_FAILED', '千问未确认')),
+            ('发送', ('发送', '上传')),
+            ('接收', ('会话接收',)),
+            ('连接', ('连接',)),
+            ('鉴权', ('鉴权',)),
+            ('云端', ('同传错误', '服务返回错误', '服务暂时不可用', 'HTTP ', '会话提前结束', '会话错误',
+                    '语音识别失败', '翻译未完成', '返回无效事件')),
+        ):
+            if any(marker in error for marker in markers):
+                return stage + suffix
+        return '会话超时' if '超时' in error else ''
+
+    @property
+    def failure_message(self) -> str:
+        reason = safe_error_message(RuntimeError(self.error)) if self.error else ''
+        label = self.failure_label
+        if label == '播放失败' and self.received_audio:
+            return '译音已返回，但本地播放失败，仍可能计费。' + reason
+        if not label or label in reason:
+            return reason
+        return f'{label} · {reason}'
+
+    @property
     def cost_unknown(self) -> bool:
-        return self.mode == 'translation' and not (self.reported or self.estimated_cost or self.cost)
+        return self.mode in ('translation', 'captions') and not (self.reported or self.estimated_cost or self.cost)
 
     @property
     def cost_label(self) -> str:
@@ -183,6 +231,7 @@ class UsageLedger:
     def summary(self, period: str = "all", provider: str = "all", *, currency: str = "CNY") -> dict[str, float | int]:
         rows = self.records(period, provider)
         translation = [r for r in rows if r.mode == "translation"]
+        captions = [r for r in rows if r.mode == 'captions']
         amounts = [r for r in rows if r.currency == currency]
         return {
             "runs": len(rows),
@@ -191,6 +240,9 @@ class UsageLedger:
             "cancelled": sum(r.status == "cancelled" for r in rows),
             "translation_runs": len(translation),
             "translation_seconds": sum(r.recorded_seconds for r in translation),
+            "caption_runs": len(captions),
+            "caption_seconds": sum(r.recorded_seconds for r in captions),
+            "caption_cost": sum(r.cost for r in captions if r.currency == currency),
             "output_seconds": sum(r.output_seconds for r in translation),
             "raw_seconds": sum(r.raw_seconds for r in rows if r.mode == "raw"),
             "cost": sum(r.cost for r in amounts),

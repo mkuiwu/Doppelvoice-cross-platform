@@ -110,13 +110,14 @@ def test_continuous_stop_drains_last_pcm_and_accounts_for_reconnect(monkeypatch)
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='AppKit only')
-def test_mac_provider_switch_hidden_panel(monkeypatch):
+def test_mac_provider_switch_hidden_panel(monkeypatch, tmp_path):
     import AppKit as A
     from doppelvoice import mac
 
     A.NSApplication.sharedApplication()
     monkeypatch.setattr(mac, 'microphone_permission', lambda: '未测试')
-    monkeypatch.setattr(mac, 'mac_credentials', lambda provider: None)
+    store = mac.CredentialStore(tmp_path / 'keys')
+    monkeypatch.setattr(mac, 'CredentialStore', lambda: store)
     monkeypatch.setattr(mac, 'write_env', Mock())
     monkeypatch.setattr(mac, 'select_provider', lambda cfg, p: qwen_config().credentials)
     monkeypatch.setattr(AppConfig, 'load', staticmethod(lambda **kw: AppConfig(Credentials())))
@@ -129,9 +130,7 @@ def test_mac_provider_switch_hidden_panel(monkeypatch):
         assert panel.cfg.provider == 'doubao'
         with patch.dict(os.environ, {}):
             panel.save_preferences(draft)
-        result = panel._key_result.get(timeout=2)
-        panel._key_result.put(result)
-        panel._poll_keychain()
+        assert panel.key_status_for('qwen') == '环境配置' and store.load() == {}
         panel.render()
         assert panel._can_translate() and '千问' in panel.home.provider.title()
         assert panel.cfg.provider == 'qwen' and panel.home.manual.isEnabled()
@@ -142,3 +141,6 @@ def test_mac_provider_switch_hidden_panel(monkeypatch):
         assert panel.cfg.credentials.workspace == 'ws-demo'
     finally:
         panel.session.close()
+        panel.meeting.close()
+        panel.captions.close()
+        panel.window.close()

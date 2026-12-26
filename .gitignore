@@ -7,6 +7,8 @@ __pycache__/
 dist/
 build/
 .env
+.master.key
+credentials.enc
 logs/
 .idea/
 .vscode/

@@ -11,8 +11,9 @@ from doppelvoice.audio.devices import list_unique_devices
 from doppelvoice.audio.routing import is_local_output, is_virtual_device, preferred_monitor
 from doppelvoice.config import Credentials, QWEN_REGIONS, valid_workspace
 from doppelvoice.gui.mac_home import BLUE, GREEN, INK, LANGS, MUTED, RED, color, rect, surface
+from doppelvoice.gui.mac_meeting_preferences import MacMeetingPreferences
 
-_TABS = ('providers', 'audio', 'language', 'advanced')
+_TABS = ('providers', 'audio', 'language', 'meeting', 'advanced')
 _PROVIDERS = ('qwen', 'doubao')
 _ROUTES = ('meeting', 'local', 'both')
 _LINE, _SOFT, _TINT = 0xE4E9F1, 0xF6F8FB, 0xEEF5FF
@@ -24,6 +25,7 @@ class MacPreferences(A.NSObject):
         self.owner = owner
         self._draft = None
         self._popup_values = {}
+        self._clear_key = False
         self._tab = 'providers'
         self._keep = []
         size = A.NSScreen.mainScreen().visibleFrame().size
@@ -41,7 +43,9 @@ class MacPreferences(A.NSObject):
         self.window.contentView().addSubview_(self.canvas)
         self._build_shell()
         self._pages = {}
-        for key, build in zip(_TABS, (self._providers, self._audio, self._language, self._advanced)):
+        self.meeting_page = MacMeetingPreferences.alloc().init()
+        for key, build in zip(_TABS, (self._providers, self._audio, self._language,
+                                      lambda: self.meeting_page.build(self), self._advanced)):
             page = A.NSView.alloc().initWithFrame_(rect(241, 71, 738, 554))
             self._pages[key] = page
             self.canvas.addSubview_(page)
@@ -52,7 +56,7 @@ class MacPreferences(A.NSObject):
         self.cancel_button = self._button('取消', 'cancel:', 803, 562, 65, flat=True, ink=MUTED)
         self._box(880, 562, 99, 36, BLUE, None, 9)
         self.save_button = self._button('保存设置', 'save:', 880, 562, 99, 36, flat=True, ink=0xFFFFFF)
-        self._show_page('providers')
+        self._show_page('providers', load=False)
 
     @objc.python_method
     def _place(self, view, x, y, w, h):
@@ -76,8 +80,8 @@ class MacPreferences(A.NSObject):
         return self._place(field, x, y, width, round(size * 1.6))
 
     @objc.python_method
-    def _button(self, title, action, x, y, width, height=34, *, symbol=None, ink=INK, flat=False):
-        b = A.NSButton.buttonWithTitle_target_action_(title, self, action)
+    def _button(self, title, action, x, y, width, height=34, *, symbol=None, ink=INK, flat=False, target=None):
+        b = A.NSButton.buttonWithTitle_target_action_(title, target or self, action)
         b.setBordered_(not flat)
         b.setContentTintColor_(color(ink))
         b.setFont_(A.NSFont.systemFontOfSize_weight_(13, A.NSFontWeightMedium))
@@ -148,7 +152,8 @@ class MacPreferences(A.NSObject):
         self._label('偏好设置', 25, 524, 155, 12, MUTED)
         self._tabs = []
         for i, (title, symbol) in enumerate((('翻译服务商', 'cloud'), ('音频与设备', 'headphones'),
-                                             ('语言与音色', 'character.bubble'), ('高级设置', 'slider.horizontal.3'))):
+                                             ('语言与音色', 'character.bubble'), ('会议字幕', 'captions.bubble'),
+                                             ('高级设置', 'slider.horizontal.3'))):
             y = 473-i*48
             bg = self._box(13, y, 183, 42, 0xE0EBFF, None, 9)
             button = self._button('   '+title, 'tab:', 25, y, 166, 42, symbol=symbol, flat=True)
@@ -210,9 +215,15 @@ class MacPreferences(A.NSObject):
         self.warm = self._switch(14, '预热并复用连接')
         self._doubao.extend((self.auth, self.model, self.warm))
         self.key_label = self._label('', 19, 111, 300, bold=True)
-        self._label('临时输入仅本次启动有效，不写入磁盘', 19, 89, 349, 12, MUTED)
+        self._label('新密钥加密保存在本机，留空则不更改', 19, 89, 315, 12, MUTED)
         self.secret = self._entry(391, 98, 225, True)
         self.test_button = self._button('测试连接', 'testConnection:', 623, 94, 101, ink=BLUE)
+        self.clear_key_button = self._button('清除密钥', 'clearKey:', 299, 97, 84,
+                                             height=26, flat=True, ink=RED)
+        self.reset_credentials_button = self._button('重置存储', 'resetCredentials:', 299, 97, 84,
+                                                      height=26, flat=True, ink=RED)
+        self.clear_key_button.setHidden_(True)
+        self.reset_credentials_button.setHidden_(True)
 
     @objc.python_method
     def _audio(self):
@@ -269,7 +280,7 @@ class MacPreferences(A.NSObject):
         self.voice_hint = self._label('', 19, 157, 424, 13, MUTED)
         self.speaker = self._entry(440, 158, 277)
         self.speaker.setPlaceholderString_('豆包预设音色 ID')
-        self._label('字幕', 0, 119, size=16, bold=True)
+        self._label('发言字幕', 0, 119, size=16, bold=True)
         self._box(0, 0, 738, 121)
         self._row(60, '同时显示原文和译文')
         self.source_text = self._switch(60, '同时显示原文和译文')
@@ -304,6 +315,11 @@ class MacPreferences(A.NSObject):
 
     @objc.python_method
     def load_draft(self, tab='providers'):
+        self._clear_drafts()
+        self._show_page(tab)
+
+    @objc.python_method
+    def _load_speech(self):
         self._draft = self.owner.preferences()
         self._draft['profiles'] = dict(self._draft['profiles'])
         self._refresh_devices(self._draft['audio'])
@@ -314,7 +330,6 @@ class MacPreferences(A.NSObject):
                              (self.dump_audio, 'dump_audio_to_disk'), (self.log_subtitle, 'log_subtitle_text')):
             control.setState_(int(self._draft[key]))
         self._set_provider(self._draft['provider'])
-        self._show_page(tab)
 
     @objc.python_method
     def _replace_items(self, popup, items, selected):
@@ -352,6 +367,7 @@ class MacPreferences(A.NSObject):
     @objc.python_method
     def _set_provider(self, name):
         self._draft['provider'] = name
+        self._clear_key = False
         qwen = name == 'qwen'
         cred = self._draft['profiles'].get(name, Credentials(provider=name))
         for i, (bg, radio, _) in enumerate(self.cards):
@@ -370,9 +386,20 @@ class MacPreferences(A.NSObject):
         self.region.selectItemAtIndex_(QWEN_REGIONS.index(cred.region) if cred.region in QWEN_REGIONS else 0)
         self.key_label.setStringValue_('DashScope API Key' if qwen else '语音 API Key')
         self.secret.setStringValue_('')
-        self.secret.setPlaceholderString_('已配置 · 留空不更改' if cred.ready else '临时密钥或读取钥匙串')
-        self._connection.setStringValue_('●  已配置' if cred.ready else '待验证 · 可使用钥匙串')
-        self._connection.setTextColor_(color(GREEN if cred.ready else MUTED))
+        status = self.owner.key_status_for(name)
+        self.secret.setPlaceholderString_('已配置 · 留空保留' if status in ('已加密保存', '环境配置')
+                                          else '请输入 API Key')
+        self._connection.setStringValue_(f'●  {status}')
+        self._connection.setTextColor_(color(GREEN if status in ('已加密保存', '环境配置') else MUTED))
+        error = self.owner.credential_error
+        self.clear_key_button.setHidden_(bool(error) or status == '未配置')
+        self.clear_key_button.setTitle_('停用密钥' if status == '环境配置' else '清除密钥')
+        self.clear_key_button.setToolTip_('仅停用本应用中的密钥，不修改外部环境配置。' if status == '环境配置'
+                                          else '保存设置后清除本机密钥，不撤销云端密钥。')
+        self.reset_credentials_button.setHidden_(not error)
+        if error:
+            self._connection.setStringValue_(error)
+            self._connection.setTextColor_(color(RED))
         tr = self._draft['translation']
         source = tr.source_language if tr.source_language != 'auto' else 'zh'
         target = tr.target_language if not qwen or tr.target_language != 'zhen' else 'en'
@@ -399,6 +426,7 @@ class MacPreferences(A.NSObject):
         name = result['provider']
         cred = result['profiles'].get(name, Credentials(provider=name))
         key = self.secret.stringValue().strip()
+        clear_key = self._clear_key and not key
         if key and (not key.isascii() or not key.isprintable() or ' ' in key):
             raise ValueError('密钥格式不正确，请检查是否包含空格。')
         qwen = name == 'qwen'
@@ -411,11 +439,19 @@ class MacPreferences(A.NSObject):
             cred = replace(cred, workspace=workspace, region=region)
         if key:
             cred = replace(cred, api_key=key, app_key='', access_key='')
+        if clear_key:
+            cred = replace(cred, api_key='', app_key='', access_key='')
         result['profiles'][name] = cred
-        audio = self._audio_draft()
-        if not probe and audio.output_mode != 'local' and not is_virtual_device(audio.output_device or ''):
+        # A missing microphone route must not block configuring a key for
+        # captions, nor erase the user's saved output when clearing one.
+        key_only = self._tab == 'providers' and (clear_key or key)
+        audio = self._draft['audio'] if key_only and not self._devices_available else self._audio_draft()
+        if key_only and ((audio.output_mode != 'local' and not is_virtual_device(audio.output_device or '')) or
+                         (audio.output_mode != 'meeting' and not audio.monitor_device)):
+            audio = self._draft['audio']
+        if not probe and not key_only and audio.output_mode != 'local' and not is_virtual_device(audio.output_device or ''):
             raise ValueError('请在音频与设备中选择虚拟麦，或切换为仅本地试听。')
-        if not probe and audio.output_mode != 'meeting' and not audio.monitor_device:
+        if not probe and not key_only and audio.output_mode != 'meeting' and not audio.monitor_device:
             raise ValueError('请在音频与设备中选择耳机。')
         clone = bool(self.voice_clone.state())
         speaker = result['translation'].speaker_id if qwen else '' if clone else self.speaker.stringValue().strip()
@@ -427,12 +463,20 @@ class MacPreferences(A.NSObject):
                       warm=bool(self.warm.state()), hotkeys=bool(self.hotkeys.state()),
                       show_source=bool(self.source_text.state()), dump_audio_to_disk=bool(self.dump_audio.state()),
                       log_subtitle_text=bool(self.log_subtitle.state()), font_size=(18, 21, 24)[self.font_size.selectedSegment()])
+        result['clear_key'] = clear_key
+        result['entered_key'] = bool(key)
         return result
 
     @objc.python_method
-    def _show_page(self, tab):
-        self._tab = tab if tab in _TABS else 'providers'
+    def _show_page(self, tab, *, load=True):
         self.window.makeFirstResponder_(None)
+        if self._tab == 'meeting' and tab != 'meeting':
+            self.meeting_page.leave()
+        self._tab = tab if tab in _TABS else 'providers'
+        if self._tab == 'meeting':
+            self.meeting_page.open_draft()
+        elif load and self._draft is None:
+            self._load_speech()
         for i, key in enumerate(_TABS):
             active = key == self._tab
             self._pages[key].setHidden_(not active)
@@ -440,6 +484,11 @@ class MacPreferences(A.NSObject):
             bg.setHidden_(not active)
             button.setContentTintColor_(color(BLUE if active else MUTED))
         self.reset_probe_state()
+
+    @objc.python_method
+    def refresh_meeting(self):
+        if self._tab == 'meeting' and self.meeting_page.options is not None:
+            self.meeting_page.refresh()
 
     def tab_(self, sender):
         self._show_page(_TABS[sender.tag()])
@@ -451,6 +500,22 @@ class MacPreferences(A.NSObject):
             self._set_provider(name)
             self.reset_probe_state()
 
+    def clearKey_(self, sender):
+        self.window.makeFirstResponder_(None)
+        self.reset_probe_state()
+        self._clear_key = True
+        self.secret.setStringValue_('')
+        self.secret.setPlaceholderString_('保存时清除；取消不会改变')
+        self._connection.setStringValue_('●  保存时清除密钥')
+        self._connection.setTextColor_(color(RED))
+
+    def resetCredentials_(self, sender):
+        try:
+            if self.owner.reset_credentials():
+                self.discard_draft()
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.probe_result(str(exc), False)
+
     def routeChanged_(self, sender):
         mode = _ROUTES[self.route.selectedSegment()]
         self.output.setEnabled_(mode != 'local')
@@ -460,7 +525,11 @@ class MacPreferences(A.NSObject):
                 view.setAlphaValue_(1 if enabled else .32)
 
     def languageChanged_(self, sender):
-        other = self.source if sender == self.target else self.target
+        self.pair_languages(sender, self.source, self.target)
+
+    @objc.python_method
+    def pair_languages(self, sender, source, target):
+        other = source if sender == target else target
         if self._value(sender) == 'zhen':
             other.selectItemAtIndex_(self._popup_values[id(other)].index('zhen'))
         elif self._value(other) == 'zhen':
@@ -487,7 +556,11 @@ class MacPreferences(A.NSObject):
 
     def save_(self, sender):
         try:
-            self.owner.save_preferences(self._collect())
+            self.window.makeFirstResponder_(None)
+            if self._tab == 'meeting':
+                self.meeting_page.save()
+            else:
+                self.owner.save_preferences(self._collect())
         except (ValueError, OSError) as exc:
             self.probe_result(str(exc), False)
             return
@@ -498,7 +571,13 @@ class MacPreferences(A.NSObject):
 
     def controlTextDidChange_(self, notification):
         if self._tab == 'providers':
+            if notification.object() is self.secret and self.secret.stringValue().strip():
+                self._clear_key = False
             self.regionChanged_(None)
+        elif self._tab == 'meeting' and notification.object() is self.meeting_page.secret:
+            if self.meeting_page.secret.stringValue().strip():
+                self.meeting_page._clear_key = False
+                self.meeting_page.refresh()
 
     def regionChanged_(self, sender):
         self.reset_probe_state()
@@ -536,18 +615,31 @@ class MacPreferences(A.NSObject):
         self._notice.setFillColor_(color(_TINT))
         self._status_label.setTextColor_(color(MUTED))
         self._status_label.setToolTip_(None)
-        self._status_label.setStringValue_({
+        message = {
             'providers': '只有保存后才会切换服务商。测试连接不会打开麦克风。',
             'audio': '自检只通过耳机回放，不上传、不保存。开始自检将放弃未保存的修改。',
             'language': '语言和音色设置仅影响实时翻译，不影响原声直通。',
+            'meeting': ('预览使用示例文字，不会采集音频。' if self.meeting_page.sections.selectedSegment() else
+                        '仅在开始字幕后上传所选来源的音频，云服务按用量计费；本地检测不计费。'),
             'advanced': '调试保存可能包含敏感内容。运行账本本身不包含录音、字幕或密钥。',
-        }[self._tab])
+        }[self._tab]
+        if self._tab == 'meeting' and self._draft is not None:
+            message += '  仅保存会议字幕，其他页草稿将丢弃。'
+        elif self._tab != 'meeting' and self.meeting_page.options is not None:
+            message += '  仅保存发言设置，会议字幕草稿将丢弃。'
+        self._status_label.setStringValue_(message)
+
+    @objc.python_method
+    def _clear_drafts(self):
+        self.window.makeFirstResponder_(None)
+        self.secret.setStringValue_('')
+        self._clear_key = False
+        self._draft = None
+        self.meeting_page.discard()
 
     @objc.python_method
     def discard_draft(self):
-        self.window.makeFirstResponder_(None)
-        self.secret.setStringValue_('')
-        self._draft = None
+        self._clear_drafts()
         self.reset_probe_state()
         self.window.orderOut_(None)
 
@@ -559,9 +651,10 @@ class MacPreferences(A.NSObject):
             self.probe_result(str(exc), False)
 
     def showUsage_(self, sender):
+        if self._tab == 'meeting':
+            self.meeting_page.leave()
         self.owner.showUsage_(None)
 
     def windowWillClose_(self, notification):
-        self.secret.setStringValue_('')
-        self._draft = None
+        self._clear_drafts()
         self.reset_probe_state()

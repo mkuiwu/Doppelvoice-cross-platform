@@ -8,8 +8,8 @@ from doppelvoice.config import AudioConfig
 
 
 def is_virtual_device(name: str) -> bool:
-    # VB-CABLE 的播放和录音端使用不同索引。兼容 MME 截断及 CABLE-A/B。
-    return bool(re.search(r'\b(?:BlackHole|CABLE(?:-[A-D])?\s+(?:Input|Output|In|Out))\b',
+    # VB-CABLE 的播放和录音端使用不同索引。兼容 MME 截断、CABLE-A/B 及 MixDesk 虚拟总线。
+    return bool(re.search(r'\b(?:BlackHole|MixDesk|CABLE(?:-[A-D])?\s+(?:Input|Output|In|Out))\b',
                           name, re.IGNORECASE))
 
 
@@ -43,7 +43,7 @@ def output_targets(audio: AudioConfig, primary: DeviceInfo) -> tuple[DeviceInfo,
             raise RuntimeError('本地试听只能使用选定的耳机或扬声器')
         return (primary,)
     if not is_virtual_device(primary.name) or primary.max_output_channels < 1:
-        raise RuntimeError('请选择虚拟输出设备 CABLE Input 或 BlackHole 2ch')
+        raise RuntimeError('请选择虚拟输出设备（MixDesk X WebRTC、BlackHole 2ch 或 CABLE Input）')
     if audio.output_mode == 'both':
         return primary, monitor(audio)
     return (primary,)

@@ -19,7 +19,7 @@ from doppelvoice.config import AppConfig, AudioConfig
 
 def validate_route(mic: DeviceInfo, output: DeviceInfo, audio: AudioConfig) -> None:
     if audio.output_mode != 'local' and not is_virtual_device(output.name):
-        raise RuntimeError('请选择虚拟输出设备 CABLE Input 或 BlackHole 2ch')
+        raise RuntimeError('请选择虚拟输出设备（MixDesk X WebRTC、BlackHole 2ch 或 CABLE Input）')
     if is_virtual_device(mic.name) or (audio.output_mode != 'local' and mic.index == output.index):
         raise RuntimeError('请用实体麦克风作为输入，避免虚拟声卡音频回环')
 

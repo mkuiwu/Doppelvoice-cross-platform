@@ -18,10 +18,20 @@ for package in ("_sounddevice_data", "_soundfile_data"):
     datas += collect_data_files(package)
     binaries += collect_dynamic_libs(package)
 
+datas += [
+    (str(project_root / "src" / "doppelvoice" / "resources"), "doppelvoice/resources"),
+    (str(project_root / "LICENSE"), "."),
+    (str(project_root / "LICENSE-MIT.txt"), "."),
+    (str(project_root / "NOTICE"), "."),
+    (str(project_root / "THIRD_PARTY_LICENSES.md"), "."),
+]
+
 hiddenimports = [
     "objc",
     "Foundation",
     "AppKit",
+    "CoreMedia",
+    "ScreenCaptureKit",
     "PyObjCTools",
     "google.protobuf.internal.builder",
     "google.protobuf.runtime_version",
@@ -86,5 +96,6 @@ app = BUNDLE(
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
         "NSMicrophoneUsageDescription": "Doppelvoice 需要麦克风来采集你按住快捷键时的发言。",
+        "NSAudioCaptureUsageDescription": "会议字幕仅使用你选择的应用播放的声音，不保存音视频。",
     },
 )

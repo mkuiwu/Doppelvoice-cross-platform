@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from doppelvoice.config import AppConfig, QWEN_MODEL
 from doppelvoice.engine.base import TranslationClient
+from doppelvoice.engine.connection import open_session
 from doppelvoice.engine.doubao import DoubaoClient
 
 
@@ -35,11 +36,9 @@ def create_client(cfg: AppConfig) -> TranslationClient:
 
 async def probe(cfg: AppConfig) -> int:
     """Test authentication and session setup without opening the microphone."""
-    client = create_client(cfg)
     start = time.monotonic()
+    client = await open_session(cfg, create_client)
     try:
-        await client.connect()
-        await client.start_session()
         elapsed = round((time.monotonic() - start) * 1000)
         await asyncio.wait_for(client.finish_session(), 3)
 

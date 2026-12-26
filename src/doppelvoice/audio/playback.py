@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-import collections
 import threading
+from contextlib import ExitStack
+from time import monotonic
 from typing import Optional
 
 import numpy as np
@@ -14,6 +15,9 @@ from doppelvoice.audio.devices import DeviceInfo, find_device
 from doppelvoice.audio.resample import resample_int16 as _resample
 from doppelvoice.audio.routing import output_targets
 from doppelvoice.config import AudioConfig
+
+
+_WARN_INTERVAL_S = 5.0
 
 
 class VirtualMicPlayback:
@@ -31,70 +35,65 @@ class VirtualMicPlayback:
         self.stream: Optional[sd.RawOutputStream] = None
         self._output_channels = cfg.channels
 
-        # Jitter buffer：环形累积 int16 样本，回调时按需取
+        # Jitter buffer：按设备帧累积 int16 样本，回调时按需取
         self._lock = threading.Lock()
         self._buf = bytearray()
         self._started = False
         self._min_start_bytes = 0    # 首次蓄能阈值（默认 jitter_buffer_ms）
-        self._restart_bytes = 0      # 下溢后重启阈值（缩短为 1/3 jitter_buffer_ms）
-        self._max_buf_bytes = 0      # 上限：超过即丢弃最早音频防止漂移
+        self._restart_bytes = 0      # 下溢后重启阈值
+        self._next_warn = 0.0
         self._silence_chunk: bytes = b""
         self._underruns = 0
         self._bytes_written = 0
-        self._bytes_dropped = 0
 
     def start(self, *, device: DeviceInfo | None = None, stereo: bool = False) -> None:
         dev = device or find_device(self.cfg.output_device, need_output=True)
         if dev is None:
             raise RuntimeError(
-                f"找不到输出虚拟麦 '{self.cfg.output_device}'。请先装 VB-Audio Virtual Cable。"
+                f"译音播放：找不到输出虚拟麦 '{self.cfg.output_device}'，请检查虚拟音频设备。"
             )
         # 用设备原生采样率，避免 Windows 软重采样失真
         self.dst_sr = int(dev.default_samplerate)
         frames_per_chunk = int(self.dst_sr * self.cfg.chunk_ms / 1000)
 
-        # jitter 目标字节数 = jitter_ms * dst_sr * 2(bytes/sample)
+        # 44.1 kHz 等设备每毫秒不是整数帧；先按完整时长向上取整到帧。
         self._output_channels = 2 if stereo else self.cfg.channels
-        bytes_per_ms = self.dst_sr * 2 * self._output_channels // 1000
-        self._min_start_bytes = self.cfg.jitter_buffer_ms * bytes_per_ms
-        self._restart_bytes = max(self._min_start_bytes // 3, 80 * bytes_per_ms)  # ≥80ms
-        # 缓冲上限：opus 模式按整句推入（一句可达 5+ 秒），需留足空间
-        # PCM 流模式按 chunk 推入（每次 <100ms），可以更紧封顶避免漂移
-        if self.cfg.output_format == "ogg_opus":
-            # 30 秒上限，足够装下任何合理的译音句子
-            self._max_buf_bytes = 30_000 * bytes_per_ms
-        else:
-            # PCM 流模式：3× jitter_buffer（~360ms）就够了
-            self._max_buf_bytes = self._min_start_bytes * 3
-        self._silence_chunk = b"\x00" * (frames_per_chunk * 2 * self._output_channels)
+        frame_bytes = 2 * self._output_channels
+        self._min_start_bytes = (self.dst_sr * self.cfg.jitter_buffer_ms + 999) // 1000 * frame_bytes
+        self._restart_bytes = (self.dst_sr * self.cfg.restart_buffer_ms + 999) // 1000 * frame_bytes
+        self._silence_chunk = bytes(frames_per_chunk * frame_bytes)
         logger.debug(
-            f"playback cap: jitter={self.cfg.jitter_buffer_ms}ms restart={self._restart_bytes // bytes_per_ms}ms "
-            f"max_buf={self._max_buf_bytes // bytes_per_ms}ms (format={self.cfg.output_format})"
+            f"playback cap: jitter={self.cfg.jitter_buffer_ms}ms restart={self.cfg.restart_buffer_ms}ms "
+            f"max_buf={self.cfg.playback_limit_s}s (format={self.cfg.output_format})"
         )
 
         logger.info(
             f"opening audio output: device={dev.name} sr={self.dst_sr}Hz jitter={self.cfg.jitter_buffer_ms}ms "
             f"chunk={frames_per_chunk} frames"
         )
-        self.stream = sd.RawOutputStream(
-            samplerate=self.dst_sr,
-            blocksize=frames_per_chunk,
-            device=dev.index,
-            channels=self._output_channels,
-            dtype="int16",
-            latency="low",
-            callback=self._callback,
-        )
-        self.stream.start()
+        try:
+            self.stream = sd.RawOutputStream(
+                samplerate=self.dst_sr,
+                blocksize=frames_per_chunk,
+                device=dev.index,
+                channels=self._output_channels,
+                dtype="int16",
+                latency="low",
+                callback=self._callback,
+            )
+            self.stream.start()
+        except Exception as exc:
+            self.stop()
+            raise RuntimeError("译音播放：无法启动输出设备，请检查设备连接和音频设置。") from exc
 
     def _callback(self, outdata, frames, time_info, status):  # noqa: D401
         if status:
             logger.debug(f"playback status: {status}")
         need = frames * 2 * self._output_channels
-        threshold = self._min_start_bytes if self._underruns == 0 else self._restart_bytes
         with self._lock:
             if not self._started:
-                if len(self._buf) >= threshold:
+                threshold = self._min_start_bytes if self._underruns == 0 else self._restart_bytes
+                if self._buf and len(self._buf) >= threshold:
                     self._started = True
                 else:
                     outdata[:] = self._silence_chunk[:need]
@@ -110,23 +109,20 @@ class VirtualMicPlayback:
                 outdata[have_len:] = self._silence_chunk[:need - have_len]
                 self._buf.clear()
                 self._underruns += 1
-                self._started = False  # 重新进入蓄能阶段（阈值会降到 _restart_bytes）
+                self._started = False  # 下次按 _restart_bytes 重新起播
         if self.cfg.stats is not None:
             self.cfg.stats.record_output(bytes(outdata))
 
     def push_pcm(self, pcm_bytes: bytes) -> None:
-        """接收豆包返回的 PCM，必要时重采样后进 buffer。超限时丢最早防漂移。"""
-        if not pcm_bytes:
-            return
-        if self.src_sr != self.dst_sr:
-            arr = np.frombuffer(pcm_bytes, dtype=np.int16)
-            arr = _resample(arr, self.src_sr, self.dst_sr)
-            pcm_bytes = arr.tobytes()
-        self.push_pcm_at_device_rate(pcm_bytes)
+        _enqueue((self,), pcm_bytes, self.src_sr)
+
+    @property
+    def _bytes_per_second(self) -> int:
+        return self.dst_sr * 2 * self._output_channels
 
     def buffer_depth_ms(self) -> int:
         with self._lock:
-            return int(len(self._buf) / 2 / self._output_channels / self.dst_sr * 1000)
+            return len(self._buf) * 1000 // self._bytes_per_second
 
     @property
     def device_sample_rate(self) -> int:
@@ -135,32 +131,19 @@ class VirtualMicPlayback:
 
     def push_pcm_at_device_rate(self, pcm_bytes: bytes) -> None:
         """接收已经按设备原生 sr 重采样好的 PCM，直接进 buffer 不再 resample。"""
-        if not pcm_bytes:
-            return
-        if self._output_channels == 2 and self.cfg.channels == 1:
-            # 只在播放侧复制单声道译音；发给豆包的输入仍是 mono。
-            pcm_bytes = np.frombuffer(pcm_bytes, dtype=np.int16).repeat(2).tobytes()
-        with self._lock:
-            self._buf.extend(pcm_bytes)
-            self._bytes_written += len(pcm_bytes)
-            if self._max_buf_bytes and len(self._buf) > self._max_buf_bytes:
-                excess = len(self._buf) - self._max_buf_bytes
-                del self._buf[:excess]
-                self._bytes_dropped += excess
+        _enqueue((self,), pcm_bytes, self.dst_sr)
 
     async def drain(self) -> None:
         """尾音可能不足 jitter 门限，强制播放并等回调消费完；stop 再排空设备。"""
-        deadline = asyncio.get_running_loop().time() + self.buffer_depth_ms() / 1000 + 2
         with self._lock:
-            self._started = True
+            deadline = monotonic() + len(self._buf) / self._bytes_per_second + self.cfg.playback_grace_s
+            self._started = bool(self._buf)
         while True:
             with self._lock:
-                if self._bytes_dropped:
-                    raise RuntimeError("译音播放缓存溢出")
                 if not self._buf:
                     return
-            if asyncio.get_running_loop().time() >= deadline:
-                raise TimeoutError("等待译音播放完成超时")
+            if monotonic() >= deadline:
+                raise TimeoutError("译音播放超时，请检查输出设备是否正常工作。")
             await asyncio.sleep(0.01)
 
     def flush(self) -> None:
@@ -168,6 +151,8 @@ class VirtualMicPlayback:
         with self._lock:
             self._buf.clear()
             self._started = False
+            self._underruns = 0
+            self._next_warn = 0.0
 
     def stop(self) -> None:
         if self.stream is not None:
@@ -179,10 +164,51 @@ class VirtualMicPlayback:
             except Exception:
                 logger.exception("Failed to close output stream")
             self.stream = None
-        logger.info(
-            f"playback stopped, underruns={self._underruns}, "
-            f"bytes={self._bytes_written}, dropped={self._bytes_dropped}"
-        )
+        logger.info(f"playback stopped, underruns={self._underruns}, bytes={self._bytes_written}")
+
+
+def _enqueue(sinks: tuple[VirtualMicPlayback, ...], data: bytes, src_sr: int) -> None:
+    """先在锁外转换，再按路由顺序加锁；任一路超限都不改动已有队列。"""
+    if not data or not sinks:
+        return
+    primary = sinks[0]
+    cfg = primary.cfg
+    limit = cfg.playback_limit_s
+    if len(data) % (2 * cfg.channels):
+        raise RuntimeError("译音播放：收到的 PCM 音频帧不完整。")
+    overflow = f"译音播放缓存超过 {limit:g} 秒上限，请暂停发言并检查输出设备。"
+    if len(data) / (src_sr * 2 * cfg.channels) > limit:
+        raise RuntimeError(overflow)  # 巨大的单块无需重采样、扩声道
+
+    converted = {}
+    chunks = []
+    for sink in sinks:
+        key = (sink.dst_sr, sink._output_channels)
+        if key not in converted:
+            pcm = np.frombuffer(data, dtype=np.int16)
+            if src_sr != sink.dst_sr:
+                pcm = _resample(pcm, src_sr, sink.dst_sr)
+            if sink._output_channels == 2 and cfg.channels == 1:
+                pcm = pcm.repeat(2)
+            converted[key] = pcm
+        chunks.append((sink, converted[key]))
+
+    with ExitStack() as locks:
+        for sink in sinks:
+            locks.enter_context(sink._lock)
+        depth = max((len(sink._buf) + pcm.nbytes) / sink._bytes_per_second for sink, pcm in chunks)
+        if depth > limit:
+            raise RuntimeError(overflow)
+        for sink, pcm in chunks:
+            sink._buf.extend(pcm)
+            sink._bytes_written += pcm.nbytes
+        now = monotonic()
+        warn = depth >= cfg.playback_warn_s and now >= primary._next_warn
+        if warn:
+            primary._next_warn = now + _WARN_INTERVAL_S
+    if warn:
+        logger.warning("Translation playback backlog: {:.3f}s, limit={}s, format={}, outputs={}",
+                       depth, limit, cfg.output_format, len(sinks))
 
 
 class RoutedPlayback:
@@ -207,17 +233,12 @@ class RoutedPlayback:
         return self._sinks[0].device_sample_rate
 
     def push_pcm(self, data: bytes) -> None:
-        for sink in self._sinks:
-            sink.push_pcm(data)
+        _enqueue(tuple(self._sinks), data, self.cfg.output_sample_rate)
 
     def push_pcm_at_device_rate(self, data: bytes) -> None:
         # Ogg 只解码一次，解码器按第一路采样率返回单声道。
-        for sink in self._sinks:
-            pcm = data
-            if data and sink.device_sample_rate != self.device_sample_rate:
-                pcm = _resample(np.frombuffer(data, dtype=np.int16), self.device_sample_rate,
-                                sink.device_sample_rate).tobytes()
-            sink.push_pcm_at_device_rate(pcm)
+        if self._sinks:
+            _enqueue(tuple(self._sinks), data, self.device_sample_rate)
 
     def buffer_depth_ms(self) -> int:
         return max((sink.buffer_depth_ms() for sink in self._sinks), default=0)

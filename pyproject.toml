@@ -3,7 +3,7 @@ name = "doppelvoice"
 version = "0.5.0"
 description = "Mac-first push-to-talk speech translation with Doubao or Qwen and local microphone passthrough for macOS and Windows."
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "GPL-3.0-only" }
 requires-python = ">=3.10"
 keywords = ["speech-translation", "voice-cloning", "doubao", "qwen", "seed-liveinterpret", "real-time", "speech-to-speech"]
 classifiers = [
@@ -11,7 +11,7 @@ classifiers = [
     "Environment :: Win32 (MS Windows)",
     "Environment :: X11 Applications :: Qt",
     "Intended Audience :: End Users/Desktop",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Operating System :: Microsoft :: Windows :: Windows 10",
     "Operating System :: Microsoft :: Windows :: Windows 11",
     "Operating System :: MacOS :: MacOS X",
@@ -34,6 +34,9 @@ dependencies = [
     "PySide6>=6.6,<7 ; sys_platform != 'darwin'",
     "qasync>=0.27,<1 ; sys_platform != 'darwin'",
     "pyobjc-framework-Cocoa>=11,<13 ; sys_platform == 'darwin'",
+    "cryptography>=46,<50 ; sys_platform == 'darwin'",
+    "pyobjc-framework-ScreenCaptureKit>=11,<13 ; sys_platform == 'darwin'",
+    "pyobjc-framework-CoreMedia>=11,<13 ; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]
@@ -57,6 +60,26 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+doppelvoice = [
+    "resources/drivers/*.pkg",
+    "resources/drivers/*.txt",
+    "resources/drivers/*.md",
+    "resources/drivers/source/*",
+    "resources/drivers/source/adelvo/*",
+    "resources/drivers/source/BlackHole/*",
+    "resources/drivers/source/BlackHole/BlackHole/*",
+    "resources/drivers/source/BlackHole/BlackHoleTests/*",
+    "resources/drivers/source/BlackHole/BlackHole.xcodeproj/*",
+    "resources/drivers/source/BlackHole/BlackHole.xcodeproj/xcshareddata/xcschemes/*",
+    "resources/drivers/source/BlackHole/BlackHole.xcodeproj/project.xcworkspace/*",
+    "resources/drivers/source/BlackHole/BlackHole.xcodeproj/project.xcworkspace/xcshareddata/*",
+    "resources/drivers/source/BlackHole/Installer/*",
+    "resources/drivers/source/BlackHole/Installer/scripts/*",
+    "resources/drivers/source/BlackHole/Uninstaller/*",
+    "resources/drivers/source/BlackHole/Uninstaller/Scripts/*",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

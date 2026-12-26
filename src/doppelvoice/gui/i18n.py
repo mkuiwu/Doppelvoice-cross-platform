@@ -139,7 +139,7 @@ TRANSLATIONS: dict[Language, dict[str, str]] = {
             "端到端实时语音翻译 + 0 样本音色克隆\n"
             "支持 9 种语言：中 / 英 / 日 / 印尼 / 西 / 葡 / 德 / 法 + 中英互译\n\n"
             "基于字节豆包同声传译 2.0 (Seed LiveInterpret 2.0)\n"
-            "MIT License"
+            "GPL-3.0 License"
         ),
     },
     "en": {
@@ -273,7 +273,7 @@ TRANSLATIONS: dict[Language, dict[str, str]] = {
             "End-to-end speech-to-speech translation with zero-shot voice cloning.\n"
             "9 languages: zh / en / ja / id / es / pt / de / fr + bilingual ZH⇄EN auto.\n\n"
             "Powered by ByteDance Doubao Simultaneous Interpretation 2.0\n"
-            "MIT License"
+            "GPL-3.0 License"
         ),
     },
 }

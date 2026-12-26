@@ -47,8 +47,8 @@ def test_drain_queue_returns_count_and_empties():
 
 def test_handle_error_transient_raises_runtime(orch):
     for code in (11301, 11303, 21300):
-        ev = TranslationEvent(kind="error", status_code=code, message="retry")
-        with pytest.raises(RuntimeError, match="remote transient"):
+        ev = TranslationEvent(kind="error", status_code=code, message="翻译服务暂时不可用")
+        with pytest.raises(RuntimeError, match="翻译服务暂时不可用"):
             orch._handle_error(ev)
 
 

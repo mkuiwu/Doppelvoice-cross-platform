@@ -283,7 +283,7 @@ class PressController:
 
     def _record_current(self, mode: str, status: str, *,
                         recorded_seconds: float = 0.0, output_seconds: float = 0.0,
-                        raw_seconds: float = 0.0, error: str = '') -> None:
+                        raw_seconds: float = 0.0, error: str = '') -> RunRecord | None:
         if not self._run_started_at:
             return
         cost = estimated_cost = 0.0
@@ -299,7 +299,7 @@ class PressController:
                 self.unreported += 1
                 cost = estimated_cost = estimate(self._provider, self._region, recorded_seconds, output_seconds)
             self._cost += cost
-        self._save_record(new_record(
+        record = new_record(
             mode=mode, status=status, started_at=self._run_started_at, tokens=self._run_tokens,
             provider=self._provider, model=self._model, region=self._region,
             direction=self._direction, first_audio_ms=self.stats.first_audio_ms,
@@ -309,8 +309,10 @@ class PressController:
             sent_bytes=self.stats.sent, received_bytes=self.stats.received,
             input_device=self._run_input_device, output_device=self._run_output_device,
             error=error,
-        ))
+        )
+        self._save_record(record)
         self._run_started_at = ''
+        return record
 
     def poll(self, on_event=None):
         if self._preheat and self._preheat.done():
@@ -392,9 +394,11 @@ class PressController:
         except Exception as exc:
             self.stats.stage = 'error'
             logger.exception('Audio session failed, mode={}', self.mode)
-            self.error = safe_error_message(exc) or '请检查网络、密钥和音频设备'
-            self.message = '失败 · ' + self.error
-            self._record_current(getattr(self, '_run_mode', self._finishing_mode or self.mode), 'error', error=self.error)
+            reason = safe_error_message(exc) or '请检查网络、密钥和音频设备'
+            mode = getattr(self, '_run_mode', self._finishing_mode or self.mode)
+            record = self._record_current(mode, 'error', error=reason)
+            self.error = record.failure_message if record else reason
+            self.message = self.error if record and record.failure_label else '失败 · ' + self.error
         finally:
             if self.stats.stage not in ('idle', 'cancelled', 'error'):
                 self.stats.stage = 'done'

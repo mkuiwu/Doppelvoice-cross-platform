@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 
 from doppelvoice.config import AppConfig
+from doppelvoice.engine.connection import connection_error, discard_client, open_session
 from doppelvoice.engine.doubao import DoubaoClient
 
 
@@ -54,40 +55,36 @@ class WarmConnection:
         self._enabled = True
         client = DoubaoClient(cfg)
         self._opening = asyncio.current_task()
+        deadline = asyncio.get_running_loop().time() + cfg.network.startup_timeout_s
         try:
-            await client.connect()
+            await asyncio.wait_for(client.connect(), min(cfg.network.connect_timeout_s, cfg.network.startup_timeout_s))
             self.keep(client)
-        except BaseException:
-            await client.close()
+        except asyncio.CancelledError:
+            await discard_client(client, deadline)
             raise
+        except Exception as exc:
+            await discard_client(client, deadline)
+            raise connection_error('豆包预热连接', exc) from None
         finally:
             self._opening = None
 
     async def start(self, cfg: AppConfig) -> DoubaoClient:
         if cfg.provider != 'doubao':
             raise ValueError('Only Doubao supports connection reuse')
-        if self._opening:
-            await asyncio.gather(asyncio.shield(self._opening), return_exceptions=True)
+        return await open_session(cfg, DoubaoClient, take_cached=lambda: self._take_cached(cfg))
+
+    async def _take_cached(self, cfg: AppConfig) -> DoubaoClient | None:
+        # Waiting for an in-flight preheat and starting a cached session both count
+        # towards the first attempt. A cancelled background preheat is not an error.
+        if self._opening is not None:
+            result, = await asyncio.gather(self._opening, return_exceptions=True)
+            if isinstance(result, Exception):
+                raise result
         cached = self._pop()
-        if cached:
+        if cached is not None:
             if (cached.cfg.credentials == cfg.credentials and cached.cfg.network == cfg.network
                     and cached.ws is not None and cached.ws.close_code is None):
                 cached.cfg = cfg
-                try:
-                    await asyncio.wait_for(cached.start_session(), timeout=2)
-                    return cached
-                except asyncio.CancelledError:
-                    await cached.close()
-                    raise
-                except Exception:
-                    # 只在尚未发出任何音频时回退一次，杜绝重播。
-                    pass
+                return cached
             await cached.close()
-        client = DoubaoClient(cfg)
-        try:
-            await client.connect()
-            await client.start_session()
-            return client
-        except BaseException:
-            await client.close()
-            raise
+        return None

@@ -44,6 +44,14 @@ def test_mac_preferences_build_show_cancel_and_reopen(monkeypatch):
         def test_preferences(self, draft):
             return None
 
+        def key_status_for(self, provider, meeting=False):
+            return '未配置'
+
+        credential_error = ''
+
+        def reset_credentials(self):
+            return True
+
         def showUsage_(self, sender):
             return None
 
@@ -53,7 +61,7 @@ def test_mac_preferences_build_show_cancel_and_reopen(monkeypatch):
     prefs.load_draft('providers')
     assert prefs._draft['provider'] == 'qwen'
     assert not prefs.window.isReleasedWhenClosed()
-    for i, tab in enumerate(('providers', 'audio', 'language', 'advanced')):
+    for i, tab in enumerate(('providers', 'audio', 'language', 'meeting', 'advanced')):
         prefs._tabs[i][1].performClick_(None)
         assert prefs._tab == tab and not prefs._pages[tab].isHidden()
         v = prefs.canvas
@@ -97,6 +105,9 @@ def test_mac_preferences_save_qwen_workspace_without_key_and_reject_changed_boun
         def probe_preferences(self, draft): return None
         def test_preferences(self, draft): return None
         def showUsage_(self, sender): return None
+        def key_status_for(self, provider, meeting=False): return '已加密保存'
+        credential_error = ''
+        def reset_credentials(self): return True
 
     prefs = MacPreferences.alloc().init()
     prefs.build(Owner())

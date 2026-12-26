@@ -7,4 +7,7 @@ python-dotenv>=1,<2
 loguru>=0.7,<1
 soxr>=1,<2
 protobuf>=6.31.1,<7
+cryptography>=46,<50
 pyobjc-framework-Cocoa>=11,<13
+pyobjc-framework-CoreMedia>=11,<13
+pyobjc-framework-ScreenCaptureKit>=11,<13

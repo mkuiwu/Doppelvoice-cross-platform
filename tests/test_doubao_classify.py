@@ -80,7 +80,7 @@ def test_classify_session_failed_is_error(client):
     ev = client._classify(_make_resp(EventType.SessionFailed, status=11500, message="bad params"))
     assert ev.kind == "error"
     assert ev.status_code == 11500
-    assert ev.message == "bad params"
+    assert "参数" in ev.message and "bad params" not in ev.message
 
 
 def test_classify_session_canceled_is_error(client):

@@ -1,4 +1,4 @@
-"""AppKit speech panel. The controls are retained once, only the level view redraws."""
+"""AppKit home: independent speech and meeting controls on the same render tick."""
 from __future__ import annotations
 
 import math
@@ -39,14 +39,14 @@ def surface(parent, frame, fill, border=None, radius=11):
 
 
 class DVLevelView(A.NSView):
-    """Decorative curves driven by live RMS levels. No sample history or extra timer."""
-    levels = (0, 0)
+    """One meeting waveform or two compact speech meters, driven by live RMS."""
+    levels = ()
     raw = False
     phase = 0.0
 
     @objc.python_method
-    def update_levels(self, mic, output, raw):
-        levels = (round(mic, 2), round(output, 2))
+    def update_levels(self, *readings, raw=False):
+        levels = tuple(round(value, 2) for value in readings)
         if levels == self.levels and not any(levels) and raw == self.raw:
             return
         self.levels, self.raw = levels, raw
@@ -54,30 +54,29 @@ class DVLevelView(A.NSView):
         self.setNeedsDisplay_(True)
 
     def drawRect_(self, dirty):
-        inks = (GREEN, 0x13B7AB) if self.raw else (BLUE, 0x8462FF)
         w = self.bounds().size.width
-        a = max(self.levels)
-        for j in range(10):
-            path = A.NSBezierPath.bezierPath()
-            path.moveToPoint_((0, 92))
-            for k in range(1, 101):
-                t = k / 100
-                amp = (13 + 36 * a) * math.sin(math.pi*t) * (.64 + .36*math.cos(9*t + j*.05))
-                dy = amp * (.75*math.sin(21*t + j*.26 + self.phase) + .37*math.sin(34*t - j*.12))
-                path.lineToPoint_((w*t, 92 - dy))
-            path.setLineWidth_(1.6 if j in (0, 9) else 1)
-            color(inks[j // 5], .82 if j in (0, 9) else .34).setStroke()
-            path.stroke()
-        for start, level in zip((54, 323), self.levels):
-            for i in range(14):
-                color(inks[0] if i < round(level * 14) else 0xCFDBED).setFill()
-                A.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-                    rect(start + i*8, 18, 5, 10), 2, 2).fill()
+        h = self.bounds().size.height
+        bar = A.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_
+        if len(self.levels) == 1:
+            level = self.levels[0]
+            for i in range(73):
+                t = i / 72
+                envelope = math.sin(math.pi*t) ** .5 * math.cos(t*15 + self.phase) ** 4
+                height = 3 + (h-3) * level * envelope * (.85 + .15*math.sin(t*50 + self.phase))
+                color(BLUE if t < .5 else 0x705CF1, .82 if level else .23).setFill()
+                bar(rect((w-3)*t, (h-height)/2, 3, height), 1.5, 1.5).fill()
+        else:
+            for index, level in enumerate(self.levels):
+                for i in range(10):
+                    ink = GREEN if self.raw else BLUE
+                    color(ink if i < round(level * 10) else 0xCFDBED).setFill()
+                    bar(rect(index*w/2 + i*5, 0, 3, h), 1.5, 1.5).fill()
 
 
 class SpeechPanel:
     def __init__(self, window, owner):
         self.window = window
+        self.owner = owner
         content = window.contentView()
         window.setAppearance_(A.NSAppearance.appearanceNamed_(A.NSAppearanceNameAqua))
         window.setBackgroundColor_(A.NSColor.whiteColor())
@@ -108,61 +107,91 @@ class SpeechPanel:
                 if image:
                     btn.setImage_(image)
                     btn.setImagePosition_(A.NSImageLeft)
+                    btn.setImageHugsTitle_(True)
             return place(btn, x, y, w, h)
 
-        self.settings = button(' 设置', 'showPreferences:', 399, 610, 85, symbol='gearshape')
-        surface(content, rect(24, 567, 35, 35), BLUE, radius=10)
-        mark = A.NSImageView.alloc().init()
-        mark.setImage_(A.NSImage.imageWithSystemSymbolName_accessibilityDescription_('waveform', None))
-        mark.setContentTintColor_(A.NSColor.whiteColor())
-        mark.setImageScaling_(A.NSImageScaleProportionallyUpOrDown)
-        place(mark, 30, 573, 23, 23)
-        label('Doppelvoice', 69, 567, 167, 31, 21, INK, True)
-        self.provider = button('', 'showPreferences:', 265, 568, 120)
-        self.badge = surface(content, rect(392, 572, 88, 26), 0xE6F8F1, radius=13)
-        self.status = label('', 392, 573, 88, 20, 12, GREEN, True, 'center')
-        self.hero = surface(content, rect(24, 367, 456, 180), 0xEEF5FF, 0xDFEAFB, 16)
-        self.wave = place(DVLevelView.alloc().init(), 25, 368, 454, 178)
-        self.direction = label('', 43, 507, 278, 24, 15, INK, True)
-        self.clock = label('', 308, 508, 152, 22, 14, BLUE, True, 'right')
-        for x, text in ((43, '输入'), (312, '输出')):
-            label(text, x, 378, 35, 20, 12, MUTED)
+        def icon(symbol, x, y, size, tint):
+            mark = A.NSImageView.alloc().init()
+            mark.setImage_(A.NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, None))
+            mark.setContentTintColor_(color(tint))
+            mark.setImageScaling_(A.NSImageScaleProportionallyUpOrDown)
+            return place(mark, x, y, size, size)
+
+        surface(content, rect(22, 592, 39, 39), BLUE, radius=11)
+        icon('waveform', 28, 598, 27, 0xFFFFFF)
+        label('声亦 Doppelvoice', 71, 594, 252, 33, 22, INK, True)
+        self.more = button('', 'more:', 369, 596, 35, symbol='ellipsis.circle')
+        self.more.setToolTip_('更多')
+        self.settings = button(' 设置', 'showPreferences:', 409, 596, 77, size=14, symbol='gearshape')
+
+        surface(content, rect(17, 344, 470, 232), 0xFFFFFF, 0xDDE3EA, 14)
+        icon('mic', 34, 542, 23, MUTED)
+        label('发言翻译', 69, 537, 112, 30, 19, INK, True)
+        self.wave = place(DVLevelView.alloc().init(), 186, 549, 115, 9)
+        self.wave.setToolTip_('麦克风输入 / 发言输出')
+        self.clock = label('', 301, 541, 94, 22, 13, MUTED, False, 'right')
+        self.status = label('', 397, 541, 74, 23, 14, MUTED, True, 'right')
+        surface(content, rect(34, 531, 436, 1), 0xE5E9EF, radius=0)
+        self.direction = label('', 32, 500, 289, 25, 15, INK, True)
+        self.provider = button('', 'showPreferences:', 326, 498, 143, 33, INK, 14)
+        self.provider.setAlignment_(A.NSTextAlignmentRight)
+        self.source = label('', 32, 474, 440, 20, 13, MUTED)
+        self.target = label('', 32, 441, 440, 33, 21, INK, True)
+        self.primary = surface(content, rect(34, 404, 212, 87), 0xFAFBFD, 0xD5DDE9)
+        self.secondary_bg = surface(content, rect(258, 404, 212, 87), 0xFAFBFD, 0xD5DDE9)
         self.shortcuts = []
-        for x, title, keys, ink in [(24, '按住翻译', '右 Option', BLUE),
-                                     (258, '按住说原声', '右 ⌘  +  右 Option', GREEN)]:
-            self.shortcuts.extend((surface(content, rect(x, 254, 222, 92), 0xFAFBFD, 0xE4E9F1),
-                                   label(title, x, 301, 222, 23, 14, ink, True, 'center'),
-                                   surface(content, rect(x + (54 if ink == BLUE else 38), 269,
-                                                         114 if ink == BLUE else 146, 27), 0xFFFFFF, 0xDDE5F0, 6),
-                                   label(keys, x, 266, 222, 25, 13, MUTED, False, 'center')))
-        self.source = label('', 70, 314, 410, 39, 14, MUTED)
-        self.target = label('', 70, 246, 410, 68, 21, INK, True)
-        self.caption_tags = []
-        for y, text, ink, bg in [(332, '原文', MUTED, 0xEFF2F6), (293, '译文', BLUE, 0xE9F2FF)]:
-            self.caption_tags.append((surface(content, rect(25, y, 36, 20), bg, radius=5),
-                                      label(text, 25, y, 36, 18, 11, ink, True, 'center')))
-        self.info = label('', 25, 218, 454, 28, 11, MUTED, False, 'center')
-        surface(content, rect(24, 132, 456, 86), 0xFFFFFF, 0xE1E7EF)
+        for x, width, keys in [(34, 112, '按住  右 Option'), (258, 160, '按住  右 ⌘ + 右 Option')]:
+            self.shortcuts.extend((surface(content, rect(x + (212-width)/2, 418, width, 23),
+                                                   0xF4F6F9, 0xDDE3EC, 5),
+                                   label(keys, x, 418, 212, 21, 12, MUTED, False, 'center')))
+        self.manual = button('开始翻译', 'toggleMic:', 34, 404, 212, 87, INK, 16)
+        self.secondary = button('原声直通', 'secondary:', 258, 404, 212, 87, INK, 16)
         self.device_buttons = []
-        for y, name, symbol in ((175, '麦克风', 'mic'), (133, '输出至', 'headphones')):
-            msg = button('  '+name, 'audioPreferences:', 33, y, 86, 42, symbol=symbol)
-            device = button('', 'audioPreferences:', 126, y, 344, 42, INK)
-            device.setAlignment_(A.NSTextAlignmentRight)
+        for x, symbol in ((34, 'mic'), (258, 'headphones')):
+            device = button('', 'audioPreferences:', x, 371, 212, 30, MUTED, 12, symbol)
             device.cell().setLineBreakMode_(A.NSLineBreakByTruncatingMiddle)
-            self.device_buttons.extend((msg, device))
-        surface(content, rect(40, 174, 424, 1), 0xEAEFF5, radius=0)
-        self.primary = surface(content, rect(24, 69, 256, 45), BLUE)
-        self.manual = button('开始翻译', 'toggleMic:', 24, 69, 256, 45, 0xFFFFFF, 15)
-        surface(content, rect(292, 69, 188, 45), 0xFFFFFF, 0xD9E1EC)
-        self.secondary = button('原声直通', 'secondary:', 292, 69, 188, 45, INK, 14)
-        surface(content, rect(0, 0, 504, 51), 0xF8FAFD, radius=0)
-        button(' 运行统计', 'showUsage:', 14, 9, 101, symbol='chart.bar')
-        self.cost = label('', 119, 12, 266, 22, 13, INK, True, 'center')
-        self.more = button(' 更多', 'more:', 392, 9, 87, symbol='ellipsis')
+            self.device_buttons.append(device)
+        self.info = label('', 32, 349, 440, 22, 12, MUTED, False, 'center')
+        self.info.setLineBreakMode_(A.NSLineBreakByTruncatingTail)
+
+        surface(content, rect(17, 52, 470, 278), 0xF0F5FF, 0xCADAF6, 14)
+        surface(content, rect(34, 294, 30, 24), BLUE, radius=7)
+        label('CC', 34, 294, 30, 22, 14, 0xFFFFFF, True, 'center')
+        label('会议字幕', 73, 289, 112, 30, 19, INK, True)
+        self.meeting_status = label('', 215, 293, 163, 23, 14, GREEN, True, 'right')
+        surface(content, rect(388, 298, 1, 15), 0xCBD6E8, radius=0)
+        icon('clock', 398, 298, 15, MUTED)
+        self.meeting_clock = label('', 413, 293, 60, 23, 14, MUTED, True, 'right')
+        surface(content, rect(34, 282, 436, 1), 0xD6E0EF, radius=0)
+        surface(content, rect(34, 247, 26, 25), BLUE, radius=7)
+        icon('video.fill', 39, 251, 17, 0xFFFFFF)
+        self.meeting_app = button('', 'meetingPreferences:', 65, 242, 165, 35, INK, 14)
+        self.meeting_app.setAlignment_(A.NSTextAlignmentLeft)
+        self.meeting_app.cell().setLineBreakMode_(A.NSLineBreakByTruncatingMiddle)
+        self.meeting_direction = label('', 231, 247, 241, 22, 13, MUTED, False, 'right')
+        self.meeting_direction.setLineBreakMode_(A.NSLineBreakByTruncatingTail)
+        self.meeting_wave = place(DVLevelView.alloc().init(), 45, 208, 414, 29)
+        self.meeting_source = label('', 32, 181, 440, 23, 14, MUTED)
+        self.meeting_target = label('', 32, 129, 440, 52, 19, INK, True)
+        self.meeting_primary = surface(content, rect(34, 87, 212, 41), 0xFFFFFF, BLUE, 9)
+        self.meeting_toggle = button('', 'meetingToggle:', 34, 87, 212, 41, BLUE, 16, 'play.fill')
+        surface(content, rect(258, 87, 212, 41), 0xFFFFFF, 0xCAD3E1, 9)
+        self.captions = button('', 'toggleCaptions:', 258, 87, 212, 41, INK, 16, 'eye')
+        self.captions.setToolTip_('显示或隐藏悬浮字幕 · 右键菜单栏 DV 可解除鼠标穿透')
+        self.meeting_info = label('', 32, 57, 440, 23, 13, MUTED, False, 'center')
+        self.meeting_info.setLineBreakMode_(A.NSLineBreakByTruncatingTail)
+
+        surface(content, rect(20, 40, 464, 1), 0xE5E9EF, radius=0)
+        button(' 运行统计', 'showUsage:', 16, 4, 100, size=14, symbol='chart.bar')
+        self.cost = label('', 117, 8, 270, 21, 12, MUTED, False, 'center')
+        self.meeting_settings = button(' 字幕设置', 'meetingPreferences:', 388, 4, 100,
+                                       size=14, symbol='slider.horizontal.3')
         self.previous = None
+        self._previous_meeting = None
         self._caption_until = 0.0
 
-    def render(self, cfg, session, ready, loading, today, permission, key_status, override, message):
+    def render(self, cfg, session, ready, today, permission, key_status, override, message):
+        self._render_meeting()
         mode = session.mode
         idle = mode == 'idle'
         raw = mode in LOCAL_MODES or (mode == 'finishing' and session._finishing_mode in LOCAL_MODES)
@@ -172,7 +201,7 @@ class SpeechPanel:
             self._caption_until = time.monotonic() + 8
         recent = idle and bool(session.target or session.source) and time.monotonic() < self._caption_until
         stats = session.stats
-        self.wave.update_levels(0 if idle else stats.input_level, 0 if idle else stats.output_level, raw)
+        self.wave.update_levels(0 if idle else stats.input_level, 0 if idle else stats.output_level, raw=raw)
         seconds = int(stats.recorded_seconds) if not idle else 0
         clock = f'{seconds // 60:02d}:{seconds % 60:02d}' + (' / 00:05' if test else '')
         if self.clock.stringValue() != clock:
@@ -182,52 +211,52 @@ class SpeechPanel:
         if self.cost.stringValue() != cost:
             self.cost.setStringValue_(cost)
         summary = stats.summary() if not idle else ''
-        key = (mode, ready, loading, cfg, raw, recent, session.source, session.target, session.message, session.error,
+        key = (mode, ready, cfg, raw, recent, session.source, session.target, session.message, session.error,
                summary, permission, key_status, override, message)
         if self.previous == key:
             return
         self.previous = key
-        state = ('读取中' if loading else '已就绪' if ready else '待配置')
+        state = '待机' if ready else '待配置'
         if not idle:
             state = ('收尾中' if mode == 'finishing' else '原声中' if raw else '回放中' if test and stats.stage == 'replay'
                      else '录音中' if test else '翻译中' if translating else '检测中')
         failed = idle and bool(session.error)
-        ink, bg = ((RED, 0xFFEFEE) if failed else (GREEN, 0xE6F8F1) if raw or idle and ready
-                   else (BLUE, 0xE8F1FF))
-        self.badge.setFillColor_(color(bg))
+        ink = RED if failed else GREEN if raw else MUTED if idle else BLUE
+        self.wave.setHidden_(idle)
+        self.clock.setHidden_(idle)
         self.status.setTextColor_(color(ink))
         self.status.setStringValue_('●  ' + ('失败' if failed else state))
         self.provider.setTitle_('阿里云千问  ›' if cfg.provider == 'qwen' else '豆包同传  ›')
         self.provider.setToolTip_(cfg.model)
-        self.hero.setFillColor_(color(0xE8FAF5 if raw else 0xEEF5FF))
         self.clock.setTextColor_(color(GREEN if raw else BLUE))
         direction = '  →  '.join(LANGS.get(k, k) for k in cfg.direction.split(' → '))
         self.direction.setStringValue_('本地录音自检' if test else '本地直通' if raw else
                                        '中英互译' if cfg.direction == 'zhen → zhen' else direction)
+        hints = idle and not recent and cfg.hotkeys
         for v in self.shortcuts:
-            v.setHidden_(not idle or recent)
+            v.setHidden_(not hints)
         self.target.setHidden_(idle and not recent)
         src = session.source if (translating or recent) and cfg.show_source else ''
         dst = session.target if translating or recent else ''
-        for controls, value in zip(self.caption_tags, (src, dst)):
-            for v in controls:
-                v.setHidden_(not value)
         self.source.setHidden_(not src)
-        self.target.setFrame_(rect(70, 246, 410, 73) if dst else rect(26, 246, 452, 68))
-        self.source.setStringValue_(src[-54:])
+        self.target.setFrame_(rect(32, 441, 440, 33 if src else 52))
+        self.source.setStringValue_(self._fit_caption(self.source, src))
         self.source.setToolTip_(src)
         self.target.setToolTip_(dst)
-        self.target.setFont_(A.NSFont.boldSystemFontOfSize_(cfg.font_size if dst else 17))
+        self.target.setFont_(A.NSFont.boldSystemFontOfSize_(min(cfg.font_size, 24) if dst else 16))
         self.target.setAlignment_(A.NSTextAlignmentLeft if dst else A.NSTextAlignmentCenter)
         # Fit by rendered height, not character count: CJK and Latin wrap differently.
-        tail = self._fit_caption(dst) if dst else ''
+        tail = self._fit_caption(self.target, dst)
         self.target.setStringValue_(tail or (
             '正在直通原声，不进行翻译' if raw else session.message if test or not translating else '等待译文…'))
-        info = message or session.message
+        info = session.error or message or session.message
         if not idle:
             info = summary if not test else '关麦后仅通过耳机回放，不上传、不保存录音。'
-        elif not cfg.hotkeys:
-            info = '快捷键已暂停 · ' + info
+        else:
+            if info == '待机 · 按住右 Option 说话':
+                info = ''
+            if not cfg.hotkeys:
+                info = '快捷键已暂停' + (' · ' + info if info else '')
         if permission in ('受限', '未授权'):
             info = f'麦克风{permission}，请检查系统隐私设置。'
         self.info.setStringValue_(info)
@@ -239,25 +268,104 @@ class SpeechPanel:
         out = local + ' · 本地' if test or audio.output_mode == 'local' else virtual
         if not test and audio.output_mode == 'both':
             out += ' + ' + local
-        for view, text in ((self.device_buttons[1], audio.input_device or '系统默认麦克风'),
-                           (self.device_buttons[3], out)):
-            view.setTitle_(text + '   ›')
+        for view, text in zip(self.device_buttons, (audio.input_device or '系统默认麦克风', out)):
+            view.setFrameOrigin_((view.frame().origin.x, 371 if info else 359))
+            view.setTitle_(' ' + text + '   ›')
             view.setToolTip_(text)
         for v in (self.provider, self.settings, *self.device_buttons):
             v.setEnabled_(idle)
         label = ('开始翻译' if ready else '配置翻译服务') if idle else (
             '取消自检' if test else '正在收尾…' if mode == 'finishing' else '停止直通' if raw
             else '停止翻译' if translating else '检测中…')
-        self.primary.setFillColor_(color(BLUE if idle else RED))
-        self.manual.setTitle_(label)
+        self.primary.setBorderColor_(color(0xD5DDE9 if idle else RED))
+        secondary = '原声直通' if idle else '切换到翻译' if raw else '音频与设备' if test else '查看统计'
+        for x, btn, bg, title, tint in ((34, self.manual, self.primary, label, INK if idle else RED),
+                                        (258, self.secondary, self.secondary_bg, secondary, INK)):
+            frame = rect(x, 404, 212, 87 if idle and not recent else 37)
+            bg.setFrame_(frame)
+            btn.setFrame_(frame)
+            btn.setAttributedTitle_(A.NSAttributedString.alloc().initWithString_attributes_(title, {
+                A.NSFontAttributeName: A.NSFont.boldSystemFontOfSize_(16 if idle else 14),
+                A.NSForegroundColorAttributeName: color(tint), A.NSBaselineOffsetAttributeName: 25 if hints else 0}))
         self.manual.setEnabled_(idle or test or mode in ACTIVE_MODES)
-        self.secondary.setTitle_('原声直通' if idle else '切换到翻译' if raw else '音频与设备' if test else '查看统计')
         self.secondary.setEnabled_(mode != 'finishing')
 
-    def _fit_caption(self, text):
+    def _render_meeting(self):
+        owner = self.owner
+        meeting, options = owner.meeting, owner.meeting_options
+        mode = meeting.mode
+        active = mode != 'idle'
+        visible = owner.captions.panel.isVisible()
+        source, target = owner.meeting_feed.latest if mode in ('running', 'stopping') else ('', '')
+        self.meeting_wave.update_levels(meeting.level if mode in ('running', 'test') else 0)
+        seconds = int(meeting.seconds) if active else 0
+        clock = f'{seconds // 60:02d}:{seconds % 60:02d}'
+        if self.meeting_clock.stringValue() != clock:
+            self.meeting_clock.setStringValue_(clock)
+        key = (mode, visible, source, target, meeting.message, meeting.error,
+               getattr(meeting, 'monitor_error', ''), options.app_name, options.bundle_id,
+               options.provider, options.source, options.target,
+               getattr(options, 'source_kind', 'app'), getattr(options, 'input_device', ''))
+        if key == self._previous_meeting:
+            return
+        self._previous_meeting = key
+        state, action = {
+            'idle': ('待机', '开始字幕'),
+            'test': ('测试中', '停止测试'), 'starting': ('启动中', '取消启动'),
+            'running': ('运行中', '停止字幕'), 'stopping': ('停止中', '正在停止…'),
+        }[mode]
+        failed = bool(meeting.error) and not active
+        ink = RED if failed else GREEN if mode == 'running' else BLUE if active else MUTED
+        self.meeting_status.setTextColor_(color(ink))
+        self.meeting_status.setStringValue_('●  ' + ('失败' if failed else state))
+        is_line = getattr(options, 'source_kind', 'app') == 'device'
+        app = (options.input_device if is_line else (options.app_name or options.bundle_id)) or '选择会议应用'
+        self.meeting_app.setTitle_(app + '  ›')
+        self.meeting_app.setToolTip_(
+            f'字幕输入：{options.input_device}（会议软件扬声器选它）' if is_line else (options.bundle_id or app))
+        provider = '阿里云千问' if options.provider == 'qwen' else '豆包同传'
+        direction = ('中英互译' if options.source == options.target == 'zhen' else
+                     ' → '.join(LANGS.get(k, k) for k in (options.source, options.target)))
+        self.meeting_direction.setStringValue_(f'{provider}  ·  {direction}')
+        self.meeting_direction.setToolTip_(self.meeting_direction.stringValue())
+
+        hint = meeting.message if meeting.message not in ('待机', '已停止') else ''
+        if failed:
+            hint = '请检查会议应用和字幕设置后重试'
+        elif not active and not (options.input_device if is_line else options.bundle_id):
+            hint = '请先在字幕设置中选择会议应用'
+        preview = target or ('等待译文…' if source else hint)
+        if not preview:
+            preview = '等待会议音频…' if active else '开始后在这里预览双语字幕'
+        self.meeting_source.setStringValue_(self._fit_caption(self.meeting_source, source))
+        self.meeting_source.setToolTip_(source)
+        self.meeting_target.setAlignment_(A.NSTextAlignmentLeft if source or target else A.NSTextAlignmentCenter)
+        self.meeting_target.setTextColor_(color(INK if target else MUTED))
+        self.meeting_target.setFont_(A.NSFont.boldSystemFontOfSize_(19 if target else 15))
+        self.meeting_target.setStringValue_(self._fit_caption(self.meeting_target, preview))
+        self.meeting_target.setToolTip_(preview)
+        self.meeting_primary.setBorderColor_(color(RED if active else BLUE))
+        self.meeting_toggle.setContentTintColor_(color(RED if active else BLUE))
+        self.meeting_toggle.setEnabled_(mode != 'stopping')
+        for btn, title, symbol in ((self.meeting_toggle, action, 'stop.fill' if active else 'play.fill'),
+                                   (self.captions, '隐藏浮窗' if visible else '显示浮窗', 'eye.slash' if visible else 'eye')):
+            if btn.title().strip() != title:
+                btn.setTitle_('  ' + title)
+                btn.setImage_(A.NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, None))
+        info = ('隐藏浮窗不会停止翻译和计费' if mode in ('running', 'starting', 'stopping') else
+                '仅测试会议音频，不翻译、不计费' if mode == 'test' else '会议字幕与发言翻译独立启动、分别计费')
+        note = meeting.error if failed else (getattr(meeting, 'monitor_error', '') or info)
+        self.meeting_info.setStringValue_(note)
+        self.meeting_info.setToolTip_(note)
+        self.meeting_info.setTextColor_(color(RED if failed else MUTED))
+
+    @staticmethod
+    def _fit_caption(field, text):
+        if not text:
+            return ''
         text = text.replace('\n', ' ')
-        font = self.target.font()
-        bounds = self.target.bounds().size
+        font = field.font()
+        bounds = field.bounds().size
 
         def fits(value):
             string = A.NSAttributedString.alloc().initWithString_attributes_(value, {A.NSFontAttributeName: font})
@@ -273,7 +381,7 @@ class SpeechPanel:
                 lo = mid
             else:
                 hi = mid
-        tail = text[-lo:]
+        tail = text[-lo:] if lo else ''
         if ' ' in tail[:12]:
             tail = tail.split(' ', 1)[1]
         return '…' + tail
