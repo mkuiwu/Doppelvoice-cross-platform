@@ -808,7 +808,7 @@ class MacCaptions(A.NSObject):
         for title, mode in (('显示本地时间', 'clock'), ('显示相对时间', 'elapsed'), ('隐藏时间', 'off')):
             add(title, mode, self.time_mode == mode)
         menu.addItem_(A.NSMenuItem.separatorItem())
-        add('鼠标穿透（右键菜单栏 DV 可解除）', 'pass', self.passthrough)
+        add('鼠标穿透（右键菜单栏声波图标可解除）', 'pass', self.passthrough)
         add('无新字幕时自动隐藏', 'autohide', self.autohide)
         add('尝试从共享中隐藏（不保证有效）', 'private', self.private)
         add('恢复默认位置并解除穿透', 'reset')

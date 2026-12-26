@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for the native macOS menu-bar application."""
+"""PyInstaller spec for the native macOS desktop application."""
 
 import os
 from pathlib import Path
@@ -41,7 +41,7 @@ hiddenimports = [
 hiddenimports += collect_submodules("doppelvoice.engine._pb")
 
 a = Analysis(
-    [str(project_root / "src" / "doppelvoice" / "mac.py")],
+    [str(project_root / "macos" / "launch.py")],
     pathex=[str(project_root / "src")],
     binaries=binaries,
     datas=datas,
@@ -86,6 +86,7 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name="Doppelvoice.app",
+    icon=str(project_root / "assets" / "macos" / "Doppelvoice.icns"),
     bundle_identifier=bundle_identifier,
     info_plist={
         "CFBundleDisplayName": "Doppelvoice",
@@ -93,7 +94,6 @@ app = BUNDLE(
         "CFBundleIdentifier": bundle_identifier,
         "CFBundleShortVersionString": short_version,
         "CFBundleVersion": build_version,
-        "LSUIElement": True,
         "NSHighResolutionCapable": True,
         "NSMicrophoneUsageDescription": "Doppelvoice 需要麦克风来采集你按住快捷键时的发言。",
         "NSAudioCaptureUsageDescription": "会议字幕仅使用你选择的应用播放的声音，不保存音视频。",

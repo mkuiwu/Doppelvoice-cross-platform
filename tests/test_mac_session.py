@@ -1,5 +1,6 @@
 """不依赖 AppKit 的 Mac 发言控制测试，全程不打开设备。"""
 import asyncio
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -9,7 +10,6 @@ import pytest
 from doppelvoice.config import AppConfig, Credentials
 from doppelvoice.engine.doubao import TranslationEvent
 from doppelvoice.gui import mac_session as mac
-from doppelvoice import mac as mac_app
 
 
 def test_hold_ignores_key_repeat_and_does_not_reopen_after_tail(monkeypatch):
@@ -34,7 +34,7 @@ def test_hold_ignores_key_repeat_and_does_not_reopen_after_tail(monkeypatch):
         session._future.result(timeout=2)
         session.poll()
         session.key(True, False, cfg)
-        assert session.mode == 'idle' and calls == ['BlackHole 2ch']
+        assert session.mode == 'idle' and calls == [cfg.audio.output_device]
         assert session.target == 'Hello' and session.cost == pytest.approx(0.0085)
     finally:
         session.close()
@@ -98,8 +98,11 @@ def test_tone_only_uses_blackhole(monkeypatch):
     assert stream.return_value.__enter__.return_value.write.call_args.args[0].shape == (48000, 2)
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Native Mac event flags')
 def test_macos_right_modifier_flags_are_side_specific():
     """Device-dependent bits must distinguish right Option/Command from left keys."""
+    from doppelvoice import mac as mac_app
+
     right_option_only = 0x80000 | 0x40
     right_command_only = 0x100000 | 0x10
     both = right_option_only | right_command_only

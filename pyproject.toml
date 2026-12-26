@@ -1,6 +1,6 @@
 [project]
 name = "doppelvoice"
-version = "0.5.0"
+version = "0.6.0"
 description = "Mac-first push-to-talk speech translation with Doubao or Qwen and local microphone passthrough for macOS and Windows."
 readme = "README.md"
 license = { text = "GPL-3.0-only" }

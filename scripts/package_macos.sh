@@ -39,6 +39,7 @@ else
     echo "No MACOS_SIGNING_IDENTITY configured; producing an unsigned development artifact."
 fi
 
+"$PYTHON" "$ROOT/scripts/check_macos_startup.py" "$APP"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ARCHIVE"
 shasum -a 256 "$ARCHIVE" | tee "$ARCHIVE.sha256"
 hdiutil create -volname "Doppelvoice" -srcfolder "$APP" -ov -format UDZO "$DMG" >/dev/null

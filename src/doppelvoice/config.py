@@ -149,10 +149,17 @@ class AudioConfig:
     playback_limit_s: float = 30.0
     playback_grace_s: float = 5.0
     capture_timeout_s: float = 5.0
+    # The Mac speech controller enables these only for translated playback.
+    level_translation: bool = False
+    translation_trim_db: float = 0.0
+    doubao_trim_db: int = 0
+    qwen_trim_db: int = 0
 
     def __post_init__(self) -> None:
         if self.output_mode not in ('meeting', 'local', 'both'):
             raise ValueError('Unknown audio output mode')
+        if any(not -6 <= value <= 6 for value in (self.doubao_trim_db, self.qwen_trim_db, self.translation_trim_db)):
+            raise ValueError('Translation volume adjustment must be within ±6 dB')
         # 防御非法值：frozen 后用 ValueError 失败比下游 PortAudio 报-9997 友好
         if self.input_sample_rate <= 0:
             raise ValueError(f"input_sample_rate must be > 0, got {self.input_sample_rate}")
@@ -283,6 +290,7 @@ class AppConfig:
                 raise RuntimeError('OUTPUT_MODE 必须为 meeting / local / both')
             audio_overrides['output_mode'] = route
         for key, field_name, low, high in (
+            ('DOUBAO_TRIM_DB', 'doubao_trim_db', -6, 6), ('QWEN_TRIM_DB', 'qwen_trim_db', -6, 6),
             ('CHUNK_MS', 'chunk_ms', 10, 1000), ('JITTER_MS', 'jitter_buffer_ms', 0, 5000),
             ('OUTPUT_RATE', 'output_sample_rate', 8000, 192000),
             ('SILENCE_THRESHOLD', 'silence_rms_threshold', 0, 1),

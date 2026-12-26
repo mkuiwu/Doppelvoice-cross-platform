@@ -8,7 +8,10 @@ import objc
 from loguru import logger
 
 from doppelvoice.audio.devices import list_unique_devices
-from doppelvoice.audio.routing import is_local_output, is_virtual_device, preferred_monitor
+from doppelvoice.audio.adelvo_drivers import MEETING_INPUT, SPEECH_OUTPUT
+from doppelvoice.audio.mac_devices import built_in_input
+from doppelvoice.audio.mac_monitor import FOLLOW, bluetooth_warning, monitor_choices
+from doppelvoice.audio.routing import is_local_output, is_virtual_device
 from doppelvoice.config import Credentials, QWEN_REGIONS, valid_workspace
 from doppelvoice.gui.mac_home import BLUE, GREEN, INK, LANGS, MUTED, RED, color, rect, surface
 from doppelvoice.gui.mac_meeting_preferences import MacMeetingPreferences
@@ -227,36 +230,31 @@ class MacPreferences(A.NSObject):
 
     @objc.python_method
     def _audio(self):
-        self._heading('音频与设备', '选择声音从哪里来，发送到哪里。')
-        self._label('音频路由', 0, 437, size=16, bold=True)
-        self.route = self._segments(0, 398, 738, ('仅虚拟麦输出', '仅本地试听', '虚拟麦 + 耳返'), 'routeChanged:')
-        self._box(0, 288, 738, 99)
-        self._paths = []
-        for i, (title, symbol) in enumerate((('实体麦克风', 'mic'), ('实时翻译', 'character.bubble'),
-                                             ('虚拟麦', 'waveform'), ('本地耳机', 'headphones'))):
-            x = 67+166*i
-            tile = self._box(x, 330, 39, 39, _TINT, None, 12)
-            image = A.NSImageView.alloc().init()
-            image.setImage_(A.NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, None))
-            image.setContentTintColor_(color(BLUE))
-            image.setImageScaling_(A.NSImageScaleProportionallyUpOrDown)
-            self._place(image, x+10, 340, 19, 19)
-            caption = self._label(title, x-51, 297, 141, 13, INK, True)
-            caption.setAlignment_(A.NSTextAlignmentCenter)
-            self._paths.append((tile, image, caption))
-            if i < 3:
-                self._label('→' if i < 2 else '＋', x+95, 320, 35, 20, MUTED)
-        self._label('设备', 0, 245, size=16, bold=True)
-        self._button('刷新设备', 'refreshDevices:', 630, 243, 111, symbol='arrow.clockwise', flat=True, ink=BLUE)
-        self._box(0, 60, 738, 178)
-        self._row(179, '输入麦克风')
-        self._row(119, '虚拟麦克风', '在会议软件里选它作为麦克风')
-        self._row(60, '本地耳机', line=False)
-        self.mic = self._popup(360, 192, 359)
-        self.output = self._popup(360, 132, 359)
-        self.monitor = self._popup(360, 73, 359)
-        self._label('本地录音自检', 17, 13, 226, 14, bold=True)
-        self._button('录 5 秒并回放', 'selfcheck:', 570, 7, 150, symbol='mic')
+        self._heading('音频与设备', '选好麦克风和耳机，再按下方提示设置会议软件。')
+        self._button('刷新设备', 'refreshDevices:', 277, 491, 108, symbol='arrow.clockwise', flat=True, ink=BLUE)
+        self.recommend = self._button('使用推荐配置', 'recommendAudio:', 399, 491, 150, ink=BLUE)
+        self._box(0, 325, 738, 126)
+        self._label('我说话 · 麦克风', 19, 420, 330, bold=True)
+        self.mic_hint = self._label('', 19, 398, 337, 12, MUTED)
+        self._box(18, 387, 702, 1, _LINE, None, 0)
+        self._row(326, '我听会 · 耳机', '接收对方原声；需要时也听自己的译音', line=False)
+        self.mic = self._popup(350, 402, 369)
+        self.monitor = self._popup(350, 341, 369)
+        self._label('我的译音发给谁？', 0, 285, 344, 16, bold=True)
+        self.route = self._segments(0, 245, 738, ('只发给对方', '只给自己试听', '对方和我都听'), 'routeChanged:')
+        self._box(0, 91, 738, 134, _TINT, 0xD8E4FD)
+        self._label('腾讯会议 / 飞书 / Zoom 里这样选', 18, 188, 397, 15, BLUE, True)
+        self._label('麦克风（输入） · 我的发言', 20, 155, 331, 13, MUTED)
+        self._label('扬声器（输出） · 对方的声音', 384, 155, 331, 13, MUTED)
+        self._box(366, 108, 1, 65, 0xD8E4FD, None, 0)
+        self.speech_line = self._label('', 19, 112, 332, 17, INK, True)
+        self.listen_line = self._label('', 382, 112, 335, 17, INK, True)
+        self.audio_help = self._label('', 3, 58, 731, 13, MUTED)
+        self._button('录 5 秒并回放', 'selfcheck:', 0, 7, 150, symbol='mic')
+        self._button('高级音频设置  ›', 'audioAdvanced:', 571, 7, 165, flat=True, ink=BLUE)
+        for control in (self.mic, self.monitor):
+            control.setTarget_(self)
+            control.setAction_('audioSelectionChanged:')
 
     @objc.python_method
     def _language(self):
@@ -289,15 +287,23 @@ class MacPreferences(A.NSObject):
 
     @objc.python_method
     def _advanced(self):
-        self._heading('高级设置', '管理快捷键和本地诊断选项。')
-        self._label('发言快捷键', 0, 425, size=16, bold=True)
-        self._box(0, 235, 738, 181)
-        self._row(355, '启用全局快捷键', '切换到会议软件后仍可使用')
-        self.hotkeys = self._switch(355, '启用全局快捷键')
-        self._row(295, '按住翻译')
-        self._label('右 Option', 628, 313, 92, 14, MUTED, True)
-        self._row(235, '按住直通原声', '先按右 ⌘，再按右 Option', False)
-        self._label('右 ⌘  +  右 Option', 562, 251, 152, 14, MUTED, True)
+        self._heading('高级设置', '译音会自动均衡音量。下方微调只影响译音，不改变会议原声。')
+        self._box(0, 327, 738, 126)
+        self._row(392, '我的发言 · 虚拟麦克风', '会议软件的麦克风要选同一个设备')
+        self.output = self._popup(348, 406, 372)
+        self.output.setTarget_(self)
+        self.output.setAction_('audioSelectionChanged:')
+        self._label('译音音量微调', 19, 347, 174, bold=True)
+        self.trims = {}
+        for key, title, x in [('qwen', '千问', 244), ('doubao', '豆包', 501)]:
+            self._label(title, x, 347, 53, 14, MUTED)
+            options = [(f'{i:+d} dB' if i else '标准 · 0 dB', i) for i in range(-6, 7)]
+            self.trims[key] = self._popup(x + 48, 341, 166, options)
+            self.trims[key].selectItemAtIndex_(6)
+        self._box(0, 230, 738, 77)
+        self._label('启用全局快捷键', 19, 271, 325, bold=True)
+        self._label('按住右 Option 翻译  ·  先按右 ⌘ 再按右 Option 直通原声', 19, 244, 600, 13, MUTED)
+        self.hotkeys = self._switch(238, '启用全局快捷键')
         self._label('隐私与诊断', 0, 183, size=16, bold=True)
         self._box(0, 0, 738, 177)
         self._row(117, '保存译音文件', '仅用于本机排查，默认关闭')
@@ -322,6 +328,10 @@ class MacPreferences(A.NSObject):
     def _load_speech(self):
         self._draft = self.owner.preferences()
         self._draft['profiles'] = dict(self._draft['profiles'])
+        self._recommended = False
+        self._link_monitor = False
+        for provider, popup in self.trims.items():
+            popup.selectItemAtIndex_(getattr(self._draft['audio'], provider + '_trim_db') + 6)
         self._refresh_devices(self._draft['audio'])
         self.route.setSelectedSegment_(_ROUTES.index(self._draft['audio'].output_mode))
         self.routeChanged_(None)
@@ -350,19 +360,79 @@ class MacPreferences(A.NSObject):
     @objc.python_method
     def _refresh_devices(self, audio):
         try:
-            inputs = [(d.name, d.name) for d in list_unique_devices('input') if not is_virtual_device(d.name)]
+            microphones = [d.name for d in list_unique_devices('input')]
+            self._lines = {n for n in microphones if is_virtual_device(n)}
+            inputs = [(n, n) for n in microphones if not is_virtual_device(n)]
             outputs = [d.name for d in list_unique_devices('output')]
             self._devices_available = True
         except Exception:
             logger.exception('Could not enumerate audio devices')
-            inputs, outputs = [], []
+            inputs, outputs, self._lines = [], [], set()
             self._devices_available = False
         monitors = [name for name in outputs if is_local_output(name)]
         self._replace_items(self.mic, [('系统默认麦克风', None)] + inputs, audio.input_device)
-        virtual = [(name, name) for name in outputs if is_virtual_device(name)]
+        self._virtual = [name for name in outputs if is_virtual_device(name)]
+        virtual = [('我的发言 · ' + name if name == SPEECH_OUTPUT else name, name) for name in self._virtual]
         self._replace_items(self.output, [('请选择虚拟麦…', None)] + virtual, audio.output_device)
-        preferred = audio.monitor_device or (preferred_monitor(monitors) if audio.output_mode == 'meeting' else None)
-        self._replace_items(self.monitor, [('请选择耳机…', None)] + [(v, v) for v in monitors], preferred)
+        items, preferred = monitor_choices(monitors, audio.monitor_device, suggest=audio.output_mode == 'meeting')
+        self._replace_items(self.monitor, items, preferred)
+        self._mic_hint(audio)
+        self._guide_routes(audio)
+
+    @objc.python_method
+    def _guide_routes(self, audio):
+        opts = getattr(self.owner, 'meeting_options', None)
+        recommended = getattr(self, '_recommended', False)
+        line = MEETING_INPUT if recommended else getattr(opts, 'input_device', MEETING_INPUT)
+        by_app = not recommended and getattr(opts, 'source_kind', None) == 'app'
+        local = audio.output_mode == 'local'
+        mic = '仅试听，不发送' if local else (audio.output_device or '请选择发言设备')
+        speaker = '系统默认耳机' if by_app else (line or '请设置会议来源')
+        for field, name in ((self.speech_line, mic), (self.listen_line, speaker)):
+            field.setStringValue_(str(name))
+            field.setToolTip_(str(name))
+        if (not by_app and line not in self._lines) or (not local and mic not in self._virtual):
+            note = '未找到对应设备。请刷新设备，或到「会议字幕」安装音频组件。'
+        elif by_app:
+            note = '正在使用指定应用采集。请在会议软件中直接选择耳机收听。'
+        else:
+            note = '选好扬声器后，回主窗口点「只听原声」即可听会；需要翻译时点「开始字幕」。'
+        self.audio_help.setStringValue_(note)
+
+    def audioAdvanced_(self, sender):
+        self._show_page('advanced')
+
+    def recommendAudio_(self, sender):
+        if not self._draft:
+            return
+        if MEETING_INPUT not in self._lines or SPEECH_OUTPUT not in self._virtual:
+            self.probe_result('未检测到两条会议线路。请在「会议字幕」安装音频组件，再刷新设备。', False)
+            return
+        mic = built_in_input(self._popup_values[id(self.mic)])
+        if not mic:
+            self.probe_result('未找到内置麦克风，请手动选择收音设备。当前选择未改变。', False)
+            return
+        self._recommended = self._link_monitor = True
+        for control, value in ((self.mic, mic), (self.output, SPEECH_OUTPUT), (self.monitor, FOLLOW)):
+            control.selectItemAtIndex_(self._popup_values[id(control)].index(value))
+        self.route.setSelectedSegment_(0)
+        self.routeChanged_(None)
+        self.probe_result('已填入推荐配置。点「保存设置」同时更新发言和会议收听，不会自动开麦或启动字幕。', True)
+
+    @objc.python_method
+    def _mic_hint(self, audio):
+        warning = bluetooth_warning(audio, getattr(self.owner, 'meeting_options', None))
+        self.mic_hint.setStringValue_('蓝牙收听可能断音，建议选电脑内置麦克风' if warning else '选择用来收录你说话声的设备')
+        self.mic_hint.setTextColor_(color(0xAA5200 if warning else MUTED))
+        self.mic_hint.setToolTip_(warning or None)
+
+    def audioSelectionChanged_(self, sender):
+        if self._draft is not None:
+            if sender is self.monitor:
+                self._link_monitor = True
+            audio = self._audio_draft()
+            self._mic_hint(audio)
+            self._guide_routes(audio)
 
     @objc.python_method
     def _set_provider(self, name):
@@ -416,6 +486,7 @@ class MacPreferences(A.NSObject):
     @objc.python_method
     def _audio_draft(self):
         return replace(self._draft['audio'], input_device=self._value(self.mic), output_device=self._value(self.output),
+                       doubao_trim_db=self._value(self.trims['doubao']), qwen_trim_db=self._value(self.trims['qwen']),
                        monitor_device=self._value(self.monitor), output_mode=_ROUTES[self.route.selectedSegment()])
 
     @objc.python_method
@@ -450,7 +521,7 @@ class MacPreferences(A.NSObject):
                          (audio.output_mode != 'meeting' and not audio.monitor_device)):
             audio = self._draft['audio']
         if not probe and not key_only and audio.output_mode != 'local' and not is_virtual_device(audio.output_device or ''):
-            raise ValueError('请在音频与设备中选择虚拟麦，或切换为仅本地试听。')
+            raise ValueError('请在「音频与设备」使用推荐配置，或选择「只给自己试听」。')
         if not probe and not key_only and audio.output_mode != 'meeting' and not audio.monitor_device:
             raise ValueError('请在音频与设备中选择耳机。')
         clone = bool(self.voice_clone.state())
@@ -465,6 +536,11 @@ class MacPreferences(A.NSObject):
                       log_subtitle_text=bool(self.log_subtitle.state()), font_size=(18, 21, 24)[self.font_size.selectedSegment()])
         result['clear_key'] = clear_key
         result['entered_key'] = bool(key)
+        if not probe and self._link_monitor:
+            if self._recommended and (MEETING_INPUT not in self._lines or audio.output_device not in self._virtual):
+                raise ValueError('推荐设备已断开，请刷新后重试。')
+            result['link_monitor'] = True
+            result['use_meeting_line'] = self._recommended
         return result
 
     @objc.python_method
@@ -519,10 +595,7 @@ class MacPreferences(A.NSObject):
     def routeChanged_(self, sender):
         mode = _ROUTES[self.route.selectedSegment()]
         self.output.setEnabled_(mode != 'local')
-        for i, group in enumerate(self._paths):
-            enabled = not ((i == 2 and mode == 'local') or (i == 3 and mode == 'meeting'))
-            for view in group:
-                view.setAlphaValue_(1 if enabled else .32)
+        self.audioSelectionChanged_(sender)
 
     def languageChanged_(self, sender):
         self.pair_languages(sender, self.source, self.target)
@@ -543,10 +616,19 @@ class MacPreferences(A.NSObject):
         self.voice_hint.setStringValue_('每次会话提取一次音色' if qwen and clone else '使用千问默认音色' if qwen
                                         else '使用豆包默认实时音色复刻' if clone else '使用指定的豆包预设音色')
 
+    @objc.python_method
+    def devices_changed(self):
+        # Do not reload the draft or discard unsaved service, language or monitor choices.
+        if self._draft is not None:
+            self._refresh_devices(self._audio_draft())
+        if self.meeting_page.options is not None:
+            self.meeting_page.refresh_routes()
+
     def refreshDevices_(self, sender):
         try:
-            self._refresh_devices(self._audio_draft())
-            if self._devices_available:
+            if not self.owner.rescan_audio():
+                self.probe_result('正在使用音频，结束发言或字幕后将自动刷新。', False)
+            elif self._devices_available:
                 self.probe_result('已刷新设备列表；缺失的设备不会自动替换。', True)
             else:
                 self.probe_result('刷新设备失败，请检查系统音频设置。', False)
@@ -617,7 +699,7 @@ class MacPreferences(A.NSObject):
         self._status_label.setToolTip_(None)
         message = {
             'providers': '只有保存后才会切换服务商。测试连接不会打开麦克风。',
-            'audio': '自检只通过耳机回放，不上传、不保存。开始自检将放弃未保存的修改。',
+            'audio': '更换耳机会同步会议收听。录音自检仅本地回放，会放弃未保存的修改。',
             'language': '语言和音色设置仅影响实时翻译，不影响原声直通。',
             'meeting': ('预览使用示例文字，不会采集音频。' if self.meeting_page.sections.selectedSegment() else
                         '仅在开始字幕后上传所选来源的音频，云服务按用量计费；本地检测不计费。'),
@@ -626,7 +708,7 @@ class MacPreferences(A.NSObject):
         if self._tab == 'meeting' and self._draft is not None:
             message += '  仅保存会议字幕，其他页草稿将丢弃。'
         elif self._tab != 'meeting' and self.meeting_page.options is not None:
-            message += '  仅保存发言设置，会议字幕草稿将丢弃。'
+            message += '  未保存的字幕草稿将丢弃。'
         self._status_label.setStringValue_(message)
 
     @objc.python_method

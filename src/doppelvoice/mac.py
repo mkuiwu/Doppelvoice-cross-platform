@@ -1,13 +1,11 @@
-"""macOS menu bar entry point: python -m doppelvoice.mac."""
+"""macOS desktop entry point: python -m doppelvoice.mac."""
 from __future__ import annotations
 
 import ctypes
-import fcntl
 import os
 import time
 from dataclasses import asdict, replace
 from datetime import date
-from pathlib import Path
 
 import AppKit as A
 import objc
@@ -17,6 +15,8 @@ from doppelvoice.config import AppConfig, Credentials, PROJECT_ROOT, PROVIDERS
 from doppelvoice.credential_store import CredentialStore, CredentialStoreError
 from doppelvoice.audio import adelvo_drivers
 from doppelvoice.audio.devices import find_device, list_unique_devices
+from doppelvoice.audio.mac_devices import DeviceWatcher
+from doppelvoice.audio.mac_monitor import FOLLOW, bluetooth_warning, refresh_portaudio, resolve_monitor
 from doppelvoice.audio.routing import is_local_output, is_virtual_device
 from doppelvoice.engine.base import TranslationEvent
 from doppelvoice.engine.factory import session_config
@@ -26,6 +26,7 @@ from doppelvoice.gui.mac_captions import MacCaptions
 from doppelvoice.gui.mac_caption_keys import CaptionKeys
 from doppelvoice.gui.mac_home import SpeechPanel
 from doppelvoice.gui.mac_session import ACTIVE_MODES, LOCAL_MODES, PressController
+from doppelvoice.gui.mac_setup import SetupGuide
 from doppelvoice.gui.mac_usage_window import MacUsageWindowController
 from doppelvoice.gui.meeting_options import MeetingOptions
 from doppelvoice.gui.meeting_session import MeetingSession
@@ -89,13 +90,17 @@ class MacPanel(A.NSObject):
         self.captions.build(self)
         self.meeting = MeetingSession(self.ledger)
         self.meeting_options = MeetingOptions.load(self.captions.defaults)
+        self._bluetooth_hint = bluetooth_warning(self.cfg.audio, self.meeting_options)
         self.meeting_feed = CaptionFeed()
         self._driver_status_cache = (0.0, None)
+        self._audio_pending = False
+        self._device_watcher = DeviceWatcher()
         self._preview = None
         self._confirming = False
         self._suspended = False
         self._closed = False
         self.home = SpeechPanel(self.window, self)
+        self.guide = SetupGuide(self, microphone_permission, A.NSUserDefaults.standardUserDefaults())
         self._apply_connection()
         self.render()
 
@@ -165,27 +170,37 @@ class MacPanel(A.NSObject):
         self.cfg = replace(self.cfg, credentials=self._profiles[self.cfg.provider])
         self._apply_connection()
         self.render()
+        self.guide.refresh()
         return True
 
     @objc.python_method
     def install(self):
         bar = A.NSMenu.alloc().init()
-        for title, commands in [('Doppelvoice', [('设置…', 'showPreferences:', ','), ('退出', 'terminate:', 'q')]),
+        for title, commands in [('Doppelvoice', [('显示主窗口', 'showPanel:', '1'),
+                                                ('配置向导与自检…', 'showSetup:', ''),
+                                                ('设置…', 'showPreferences:', ','), ('退出', 'terminate:', 'q')]),
+                                ('窗口', [('关闭窗口', 'performClose:', 'w')]),
                                 ('编辑', [('剪切', 'cut:', 'x'), ('复制', 'copy:', 'c'),
                                         ('粘贴', 'paste:', 'v'), ('全选', 'selectAll:', 'a')])]:
             sub = A.NSMenu.alloc().initWithTitle_(title)
             for text, action, key in commands:
                 item = sub.addItemWithTitle_action_keyEquivalent_(text, action, key)
-                if action == 'showPreferences:':
+                if action in ('showPanel:', 'showSetup:', 'showPreferences:'):
                     item.setTarget_(self)
             bar.addItemWithTitle_action_keyEquivalent_(title, None, '').setSubmenu_(sub)
         A.NSApp().setMainMenu_(bar)
         self.item = A.NSStatusBar.systemStatusBar().statusItemWithLength_(A.NSVariableStatusItemLength)
+        self._status_active = None
         self.item.button().setTarget_(self)
         self.item.button().setAction_('statusClick:')
         self.item.button().sendActionOn_(A.NSEventMaskLeftMouseUp | A.NSEventMaskRightMouseUp)
         self.captions.keys = CaptionKeys(self.captions.command)
         self.captions.keys.start()
+        try:
+            if not self._device_watcher.start():
+                logger.warning('CoreAudio notifications unavailable; use manual rescan')
+        except Exception:
+            logger.exception('Could not watch CoreAudio devices; manual rescan is still available')
         A.NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(
             self, 'willTerminate:', A.NSApplicationWillTerminateNotification, None)
         self.render()
@@ -201,7 +216,8 @@ class MacPanel(A.NSObject):
         if event and (event.type() == A.NSEventTypeRightMouseUp or
                       event.modifierFlags() & A.NSEventModifierFlagControl):
             menu = self.captions.menu()
-            action = '停止会议字幕' if self.meeting.mode != 'idle' else '开始会议字幕…'
+            action = ('停止收听原声' if self.meeting.mode == 'monitor' else
+                      '停止会议字幕' if self.meeting.mode != 'idle' else '开始会议字幕…')
             menu.insertItem_atIndex_(A.NSMenuItem.separatorItem(), 0)
             for title, selector in [('会议字幕设置…', 'meetingPreferences:'), (action, 'meetingToggle:')]:
                 item = menu.insertItemWithTitle_action_keyEquivalent_atIndex_(title, selector, '', 0)
@@ -261,6 +277,7 @@ class MacPanel(A.NSObject):
         self.captions.save()
         self.captions.defaults.setObject_forKey_(asdict(options), 'meeting')
         self.meeting_options = options
+        self._bluetooth_hint = bluetooth_warning(self.cfg.audio, options)
         if options != old:
             self.meeting_feed.clear()
             if self.captions.meeting_focus:
@@ -269,6 +286,7 @@ class MacPanel(A.NSObject):
             self.meeting.error = ''
             self.meeting.message = ''
         self.render()
+        self.guide.refresh()
 
     @objc.python_method
     def test_meeting(self, bundle_id, source_kind='app', monitor_device=''):
@@ -282,7 +300,7 @@ class MacPanel(A.NSObject):
             if dev is None:
                 raise ValueError('未找到所选虚拟音频设备，请先安装音频组件或点击刷新。')
             self._assert_no_loop(dev.name)
-            self.meeting.start(dev.name, None, source_kind='device', monitor_device=monitor_device)
+            self.meeting.start(dev.name, None, source_kind='device', monitor_device=resolve_monitor(monitor_device))
             return
         if not bundle_id or not any(b == bundle_id for _, b in self.meeting_apps()):
             raise ValueError('请先选择正在运行的会议应用。')
@@ -294,6 +312,27 @@ class MacPanel(A.NSObject):
             return [d.name for d in list_unique_devices('output') if is_local_output(d.name)]
         except OSError:
             return []
+
+    @objc.python_method
+    def rescan_audio(self):
+        # PortAudio indexes are process-wide. Never invalidate a running stream,
+        # including self-check, meeting test or the tail of a previous utterance.
+        self._audio_pending = self.session.mode != 'idle' or self.meeting.mode != 'idle'
+        if self._audio_pending:
+            return False
+        refresh_portaudio()
+        self._bluetooth_hint = bluetooth_warning(self.cfg.audio, getattr(self, 'meeting_options', None))
+        self._driver_status_cache = (0.0, None)
+        if self.settings and self.settings.window.isVisible():
+            self.settings.devices_changed()
+        self.guide.refresh()
+        if self.cfg.audio.output_mode != 'meeting' and self.cfg.audio.monitor_device == FOLLOW:
+            try:
+                name = resolve_monitor(FOLLOW)
+                self._message = '' if self._bluetooth_hint else f'系统默认耳机：{name}'
+            except ValueError as exc:
+                self._message = str(exc)
+        return True
 
     @objc.python_method
     def meeting_line_devices(self):
@@ -387,6 +426,26 @@ class MacPanel(A.NSObject):
         if self.meeting.mode != 'idle':
             self.meeting.stop()
 
+    def listenToggle_(self, sender):
+        if self.meeting.mode == 'monitor':
+            self._stop_meeting()
+        elif self.meeting.mode == 'idle' and not self._confirming:
+            if self.settings and self.settings.window.isVisible():
+                self.audioPreferences_(None)
+                return
+            opts = self.meeting_options
+            try:
+                if opts.source_kind != 'device' or not opts.input_device:
+                    raise ValueError('请在「音频与设备」使用推荐配置，或在会议软件直接选耳机。')
+                self._assert_no_loop(opts.input_device)
+                target = opts.monitor_device
+                if target in ('', 'off'):
+                    target = self.cfg.audio.monitor_device or FOLLOW
+                self.meeting.start_monitor(opts.input_device, resolve_monitor(target))
+            except (ValueError, OSError, RuntimeError) as exc:
+                self.meeting.error = safe_error_message(exc) or '请检查会议的扬声器和本地耳机。'
+        self.render()
+
     def meetingToggle_(self, sender):
         if self.meeting.mode != 'idle':
             self._stop_meeting()
@@ -441,7 +500,7 @@ class MacPanel(A.NSObject):
         alert.setMessageText_(f'开始翻译 {app_name} 的声音？')
         alert.setInformativeText_(f'来自「{app_name}」的音频（可能包含其他应用声音或提示音）将持续发送给{service}，'
                                   '可能按用量计费。请先征得参会者同意。\n\n隐藏浮窗不会停止上传。'
-                                  '可在主面板或右键菜单栏 DV 停止字幕。')
+                                  '可在主面板或右键菜单栏声波图标停止字幕。')
         alert.addButtonWithTitle_('取消')
         alert.addButtonWithTitle_('同意并开始字幕')
         return alert.runModal() == A.NSAlertSecondButtonReturn
@@ -456,7 +515,7 @@ class MacPanel(A.NSObject):
             return
         source = source_name or self.meeting_options.bundle_id
         self.meeting.start(source, cfg, source_kind=self.meeting_options.source_kind,
-                           monitor_device=self.meeting_options.monitor_device)
+                           monitor_device=resolve_monitor(self.meeting_options.monitor_device))
         self.meeting_feed.clear()
         self.meeting_feed.begin()
         self.captions.use_meeting(True)
@@ -475,8 +534,21 @@ class MacPanel(A.NSObject):
 
     def showPanel_(self, sender):
         A.NSApp().activateIgnoringOtherApps_(True)
+        if self.window.isMiniaturized():
+            self.window.deminiaturize_(None)
         self.window.makeKeyAndOrderFront_(None)
         self.window.makeFirstResponder_(None)
+
+    def showSetup_(self, sender):
+        self.guide.show()
+
+    def applicationShouldHandleReopen_hasVisibleWindows_(self, app, visible):
+        # A floating caption may still be visible after the main window closes.
+        self.showPanel_(None)
+        return False
+
+    def applicationShouldTerminateAfterLastWindowClosed_(self, app):
+        return False
 
     def quitApp_(self, sender):
         A.NSApp().terminate_(None)
@@ -490,6 +562,7 @@ class MacPanel(A.NSObject):
             return
         self._closed = True
         self.timer.invalidate()
+        self._device_watcher.close()
         self._stop_meeting()
         self.session.stop()
         self.captions.keys.close()
@@ -512,7 +585,8 @@ class MacPanel(A.NSObject):
         menu.setAutoenablesItems_(False)
         item = menu.addItemWithTitle_action_keyEquivalent_('悬浮字幕', None, '')
         item.setSubmenu_(self.captions.menu())
-        for title, action in [('音频与设备…', 'audioPreferences:'), ('高级设置…', 'advancedPreferences:'),
+        for title, action in [('配置向导与自检…', 'showSetup:'),
+                              ('音频与设备…', 'audioPreferences:'), ('高级设置…', 'advancedPreferences:'),
                               ('发送 BlackHole 测试音', 'testAudio:'), ('重新启动', 'restartApp:'),
                               ('退出 Doppelvoice', 'quitApp:')]:
             item = menu.addItemWithTitle_action_keyEquivalent_(title, action, '')
@@ -585,8 +659,8 @@ class MacPanel(A.NSObject):
                 controller.build(self)
                 self.settings = controller
             if self.settings.window.isVisible():
-                if tab == 'meeting' and self.settings._tab != 'meeting':
-                    self.settings._show_page('meeting')
+                if self.settings._tab != tab:
+                    self.settings._show_page(tab)
                 self.settings.window.makeKeyAndOrderFront_(None)
                 return
             self._cancel_probe()
@@ -632,10 +706,23 @@ class MacPanel(A.NSObject):
     @objc.python_method
     def save_preferences(self, draft):
         updated = self._candidate(draft)
+        routes = self.meeting_options
+        if draft.get('use_meeting_line'):
+            routes = replace(routes, source_kind='device', input_device=adelvo_drivers.MEETING_INPUT)
+        if draft.get('link_monitor') and routes.source_kind == 'device':
+            routes = replace(routes, monitor_device=updated.audio.monitor_device or 'off')
+        if routes != self.meeting_options:
+            routes.validate()
+            if self.meeting.mode != 'idle':
+                raise ValueError('请先停止收听、检测或字幕，再更换会议设备。')
+        if (routes.source_kind == 'device' and updated.audio.output_mode != 'local'
+                and updated.audio.output_device == routes.input_device):
+            raise ValueError('两条线路不能相同。请点「音频与设备 → 使用推荐配置」。')
         name, cred = updated.provider, updated.credentials
         old = self._profiles[name]
         changed_key = (old.api_key, old.app_key, old.access_key) != (cred.api_key, cred.app_key, cred.access_key)
         values = preference_values(updated)
+        values.update(QWEN_TRIM_DB=str(updated.audio.qwen_trim_db), DOUBAO_TRIM_DB=str(updated.audio.doubao_trim_db))
         persist = changed_key or draft.get('entered_key') or draft.get('clear_key') or (
             name in self._saved and self._saved[name] != cred)
         if name == 'qwen' and name not in self._saved and not old.api_key and not persist:
@@ -653,16 +740,21 @@ class MacPanel(A.NSObject):
                 self._save_key(name, prior)
             raise
         os.environ.update(values)
+        if routes != self.meeting_options:
+            self.captions.defaults.setObject_forKey_(asdict(routes), 'meeting')
+            self.meeting_options = routes
         self._cancel_probe()
         self.session.prepare(None, False)
         self.session.error = self.session.source = self.session.target = ''
         self.captions.speech_feed.clear()
         self._message = ''
         self.cfg = updated
+        self._bluetooth_hint = bluetooth_warning(updated.audio, self.meeting_options)
         self.captions.layout()
         self._profiles[name] = cred
         self._apply_connection()
         self.render()
+        self.guide.refresh()
 
     @objc.python_method
     def probe_preferences(self, draft):
@@ -699,7 +791,8 @@ class MacPanel(A.NSObject):
     def test_preferences(self, draft):
         if self.session.mode != 'idle' or not draft['audio'].monitor_device:
             raise ValueError('请先停止发言并选择本地耳机。')
-        self._selfcheck_audio = replace(draft['audio'], output_mode='local', output_device=None)
+        self._selfcheck_audio = replace(draft['audio'], output_mode='local', output_device=None,
+                                        monitor_device=resolve_monitor(draft['audio'].monitor_device))
         self._message = ''
         self._cancel_probe()
         self.session.selfcheck(replace(self.cfg, audio=self._selfcheck_audio))
@@ -741,13 +834,22 @@ class MacPanel(A.NSObject):
     def tick_(self, timer):
         self._poll_probe()
         self._poll_meeting()
+        watcher = getattr(self, '_device_watcher', None)
+        if watcher and (watcher.consume() or (self._audio_pending and self.session.mode == self.meeting.mode == 'idle')):
+            try:
+                self.rescan_audio()
+            except Exception:
+                logger.exception('Could not refresh audio devices after CoreAudio change')
+                self._message = '音频设备刷新失败，请在「音频与设备」中手动刷新。'
         flags = int(A.NSEvent.modifierFlags()) | int(_flags_state(1))
         option, command = right_option(flags), right_command(flags)
         editing = self.settings is not None and self.settings.window.isVisible()
+        guide = getattr(self, 'guide', None)
+        editing = editing or bool(guide and guide.window and guide.window.isKeyWindow())
         ready = self.cfg.hotkeys and not editing and not self._confirming
         self.key_status = ('快捷键暂停' if not ready else '识别到原声组合键' if option and command
                            else '识别到右 Option' if option else '等待快捷键')
-        if self.window.isVisible() and time.monotonic() >= self.next_permission_check:
+        if (self.window.isVisible() or editing) and time.monotonic() >= self.next_permission_check:
             self.permission = microphone_permission()
             self.next_permission_check = time.monotonic() + 1
         cfg = self.cfg if command or self._can_translate() else None
@@ -774,43 +876,60 @@ class MacPanel(A.NSObject):
             self._day = date.today()
         s = self.session
         self.captions.update(s)
-        self.home.render(self.cfg, s, self._can_translate(),
-                         self._today_cost, self.permission, self.key_status, self._selfcheck_audio, self._message)
+        ready = self._can_translate()
+        self.home.render(self.cfg, s, ready,
+                         self._today_cost, self.permission, self.key_status, self._selfcheck_audio,
+                         self._message or (self._bluetooth_hint if ready else ''))
         if hasattr(self, 'item'):
-            default = {'meeting': 'DV 译', 'local': 'DV 试听', 'both': 'DV 双路'}[self.cfg.audio.output_mode]
-            title = ('DV 原' if s.mode in LOCAL_MODES else 'DV 译中' if s.mode in ('hold', 'manual')
-                     else 'DV 收尾' if s.mode == 'finishing' else 'DV 自检' if s.mode == 'selfcheck' else default)
-            meeting_status = {'test': '测音', 'starting': '字幕连接中', 'running': '字幕中', 'stopping': '字幕收尾'}
+            default = {'meeting': '会议输出', 'local': '本地试听', 'both': '双路输出'}[self.cfg.audio.output_mode]
+            title = ('原声' if s.mode in LOCAL_MODES else '翻译中' if s.mode in ('hold', 'manual')
+                     else '收尾中' if s.mode == 'finishing' else '自检中' if s.mode == 'selfcheck' else default)
+            meeting_status = {'test': '测音', 'monitor': '收听原声', 'starting': '字幕连接中',
+                              'running': '字幕中', 'stopping': '停止中'}
             tag = meeting_status.get(self.meeting.mode)
             if tag:
-                title = f'DV {tag}' if s.mode == 'idle' else f'{title} · {tag}'
-            if self.item.button().title() != title:
-                self.item.button().setTitle_(title)
-            tip = s.message + '\n左键打开主面板 · 右键管理悬浮字幕'
+                title = tag if s.mode == 'idle' else f'{title} · {tag}'
+            active = s.mode != 'idle' or bool(tag)
+            button = self.item.button()
+            if self._status_active != active:
+                symbol = 'waveform.circle.fill' if active else 'waveform'
+                image = A.NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, '声亦')
+                if image:
+                    image.setTemplate_(True)
+                    button.setImage_(image)
+                else:
+                    button.setTitle_('●' if active else '声')
+                self._status_active = active
+            tip = f'声亦 · {title}\n{s.message}\n左键打开主面板 · 右键管理悬浮字幕'
             if self.meeting.error or tag:
                 tip += '\n' + (self.meeting.error or self.meeting.message or tag)
-            if self.item.button().toolTip() != tip:
-                self.item.button().setToolTip_(tip)
+            if button.toolTip() != tip:
+                button.setToolTip_(tip)
+                button.setAccessibilityLabel_(f'声亦 · {title}')
+
+
+def run_panel(app):
+    panel = MacPanel.alloc().init()
+    panel.build()
+    app.setDelegate_(panel)
+    panel.install()
+    try:
+        panel.showPanel_(None)
+        panel.guide.show_if_needed()
+        app.run()
+    finally:
+        panel.shutdown()
 
 
 def main():
-    with Path(__file__).open('rb') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print('Doppelvoice 已运行，请点击菜单栏的 DV 译。')
+    from doppelvoice.mac_startup import instance_lock
+    with instance_lock() as acquired:
+        if not acquired:
             return
         setup_logging(PROJECT_ROOT / 'logs')
         app = A.NSApplication.sharedApplication()
-        app.setActivationPolicy_(A.NSApplicationActivationPolicyAccessory)
-        panel = MacPanel.alloc().init()
-        panel.build()
-        panel.install()
-        panel.showPanel_(None)
-        try:
-            app.run()
-        finally:
-            panel.shutdown()
+        app.setActivationPolicy_(A.NSApplicationActivationPolicyRegular)
+        run_panel(app)
 
 
 if __name__ == '__main__':

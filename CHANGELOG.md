@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
+### Added
+- macOS: Dock access, a setup guide, local checks and recommended meeting routes with explicit microphone and speaker labels.
+- macOS: independent local meeting audio monitoring through headphones without uploading audio for captions. Translated speech now uses automatic leveling and separate provider trims.
+- Windows x64: portable ZIP packaging with an offline startup check of the extracted executable.
+
+### Fixed
+- macOS: prevent recursive launches and missing-source startup failures in frozen builds. Check the packaged entry point before distribution.
+- macOS: refresh the audio device list after hot-plugging, follow the default headphones and warn about Bluetooth microphone conflicts.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added

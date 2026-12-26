@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from contextlib import ExitStack
+from copy import copy
 from time import monotonic
 from typing import Optional
 
@@ -12,6 +13,7 @@ import sounddevice as sd
 from loguru import logger
 
 from doppelvoice.audio.devices import DeviceInfo, find_device
+from doppelvoice.audio.leveling import TranslationLeveler
 from doppelvoice.audio.resample import resample_int16 as _resample
 from doppelvoice.audio.routing import output_targets
 from doppelvoice.config import AudioConfig
@@ -217,6 +219,7 @@ class RoutedPlayback:
     def __init__(self, cfg: AudioConfig):
         self.cfg = cfg
         self._sinks: list[VirtualMicPlayback] = []
+        self._leveler: TranslationLeveler | None = None
 
     def start(self, primary: DeviceInfo) -> None:
         try:
@@ -233,12 +236,25 @@ class RoutedPlayback:
         return self._sinks[0].device_sample_rate
 
     def push_pcm(self, data: bytes) -> None:
-        _enqueue(tuple(self._sinks), data, self.cfg.output_sample_rate)
+        self._push(data, self.cfg.output_sample_rate)
 
     def push_pcm_at_device_rate(self, data: bytes) -> None:
         # Ogg 只解码一次，解码器按第一路采样率返回单声道。
         if self._sinks:
-            _enqueue(tuple(self._sinks), data, self.device_sample_rate)
+            self._push(data, self.device_sample_rate)
+
+    def _push(self, data: bytes, rate: int) -> None:
+        frame_bytes = self.cfg.channels * 2
+        if (not self._sinks or not data or not getattr(self.cfg, 'level_translation', False)
+                or len(data) % frame_bytes or len(data) / (rate * frame_bytes) > self.cfg.playback_limit_s):
+            # Keep the existing frame validation / oversized chunk rejection ahead of DSP.
+            _enqueue(tuple(self._sinks), data, rate)
+            return
+        # Process once before fan-out. Commit detector state only if all sinks accepted the chunk.
+        leveler = copy(self._leveler) if self._leveler and self._leveler.rate == rate else TranslationLeveler(
+            rate, self.cfg.channels, getattr(self.cfg, 'translation_trim_db', 0.))
+        _enqueue(tuple(self._sinks), leveler.process(data), rate)
+        self._leveler = leveler
 
     def buffer_depth_ms(self) -> int:
         return max((sink.buffer_depth_ms() for sink in self._sinks), default=0)
@@ -247,10 +263,12 @@ class RoutedPlayback:
         await asyncio.gather(*(sink.drain() for sink in self._sinks))
 
     def flush(self) -> None:
+        self._leveler = None
         for sink in self._sinks:
             sink.flush()
 
     def stop(self) -> None:
+        self._leveler = None
         for sink in self._sinks:
             sink.stop()
         self._sinks.clear()

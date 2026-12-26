@@ -15,7 +15,7 @@ import qasync
 from loguru import logger
 from PySide6.QtWidgets import QApplication
 
-from doppelvoice.config import AppConfig
+from doppelvoice.config import AppConfig, Credentials
 from doppelvoice.gui.i18n import i18n
 from doppelvoice.gui.main_window import MainWindow
 from doppelvoice.gui.theme import stylesheet
@@ -27,11 +27,12 @@ def _load_or_dummy_config() -> AppConfig:
     return AppConfig.load(allow_missing=True)
 
 
-def main() -> int:
+def main(*, smoke_test: bool = False) -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Doppelvoice")
 
-    cfg = _load_or_dummy_config()
+    cfg = (AppConfig(Credentials(), warm=False, hotkeys=False) if smoke_test
+           else _load_or_dummy_config())
     setup_logging(cfg.log_dir, cfg.log_level)
     logger.info("GUI starting (lang={})", i18n.lang)
 
@@ -42,7 +43,21 @@ def main() -> int:
     app.setStyleSheet(stylesheet(theme))
 
     win = MainWindow(cfg, i18n, theme=theme)
-    win.show()
+    if smoke_test:
+        from PySide6.QtCore import QTimer
+        import sounddevice
+        import soundfile
+        import soxr
+
+        # Exercise the actual Qt platform, SVG renderer, native codecs and event
+        # loop without showing a window, polling hotkeys or opening an audio device.
+        win._timer.stop()
+        if (win.grab().isNull() or not sounddevice.get_portaudio_version()[0]
+                or 'OGG' not in soundfile.available_formats() or not soxr.__version__):
+            raise RuntimeError('Windows package smoke test failed')
+        QTimer.singleShot(0, app.quit)
+    else:
+        win.show()
 
     with loop:
         return loop.run_forever() or 0

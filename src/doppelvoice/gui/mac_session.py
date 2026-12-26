@@ -202,10 +202,24 @@ class PressController:
                 cfg = replace(cfg, audio=replace(cfg.audio, output_mode='local'))
         elif cfg is None or not has_credentials(cfg.credentials):
             return
+        if sys.platform == 'darwin' and cfg.audio.output_mode != 'meeting':
+            from doppelvoice.audio.mac_monitor import FOLLOW, resolve_monitor
+            if cfg.audio.monitor_device == FOLLOW:
+                # Pin this utterance before opening a mic or starting a paid session.
+                try:
+                    name = resolve_monitor(FOLLOW)
+                except ValueError as exc:
+                    self.error = self.message = str(exc)
+                    return
+                cfg = replace(cfg, audio=replace(cfg.audio, monitor_device=name))
         output = self.output_device or cfg.audio.output_device
         self.stats = AudioStats(stage='opening')
-        cfg = replace(cfg, audio=replace(cfg.audio, output_device=output, stats=self.stats),
-                      translation=replace(cfg.translation, mode='s2s'))
+        audio = replace(cfg.audio, output_device=output, stats=self.stats)
+        if sys.platform == 'darwin' and not local_voice:
+            trim = audio.qwen_trim_db if cfg.provider == 'qwen' else audio.doubao_trim_db
+            audio = replace(audio, level_translation=True, translation_trim_db=trim)
+        cfg = replace(cfg, audio=audio,
+                       translation=replace(cfg.translation, mode='s2s'))
         self.source = self.target = ''
         self.error = ''
         self.mode = mode

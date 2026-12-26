@@ -119,7 +119,9 @@ class SpeechPanel:
 
         surface(content, rect(22, 592, 39, 39), BLUE, radius=11)
         icon('waveform', 28, 598, 27, 0xFFFFFF)
-        label('声亦 Doppelvoice', 71, 594, 252, 33, 22, INK, True)
+        label('声亦 Doppelvoice', 71, 594, 211, 33, 22, INK, True)
+        self.setup = button(' 自检', 'showSetup:', 284, 596, 81, size=14, symbol='checkmark.circle')
+        self.setup.setToolTip_('配置向导与自检')
         self.more = button('', 'more:', 369, 596, 35, symbol='ellipsis.circle')
         self.more.setToolTip_('更多')
         self.settings = button(' 设置', 'showPreferences:', 409, 596, 77, size=14, symbol='gearshape')
@@ -173,11 +175,14 @@ class SpeechPanel:
         self.meeting_wave = place(DVLevelView.alloc().init(), 45, 208, 414, 29)
         self.meeting_source = label('', 32, 181, 440, 23, 14, MUTED)
         self.meeting_target = label('', 32, 129, 440, 52, 19, INK, True)
-        self.meeting_primary = surface(content, rect(34, 87, 212, 41), 0xFFFFFF, BLUE, 9)
-        self.meeting_toggle = button('', 'meetingToggle:', 34, 87, 212, 41, BLUE, 16, 'play.fill')
-        surface(content, rect(258, 87, 212, 41), 0xFFFFFF, 0xCAD3E1, 9)
-        self.captions = button('', 'toggleCaptions:', 258, 87, 212, 41, INK, 16, 'eye')
-        self.captions.setToolTip_('显示或隐藏悬浮字幕 · 右键菜单栏 DV 可解除鼠标穿透')
+        self.meeting_primary = surface(content, rect(34, 87, 142, 41), 0xFFFFFF, BLUE, 9)
+        self.meeting_toggle = button('', 'meetingToggle:', 34, 87, 142, 41, BLUE, 15, 'play.fill')
+        surface(content, rect(185, 87, 138, 41), 0xFFFFFF, 0xCAD3E1, 9)
+        self.listen = button('  只听原声', 'listenToggle:', 185, 87, 138, 41, INK, 15, 'headphones')
+        self.listen.setToolTip_('仅在耳机播放会议原声，不翻译、不上传。切换到字幕前先停止收听。')
+        surface(content, rect(332, 87, 138, 41), 0xFFFFFF, 0xCAD3E1, 9)
+        self.captions = button('', 'toggleCaptions:', 332, 87, 138, 41, INK, 15, 'eye')
+        self.captions.setToolTip_('显示或隐藏悬浮字幕 · 右键菜单栏声波图标可解除鼠标穿透')
         self.meeting_info = label('', 32, 57, 440, 23, 13, MUTED, False, 'center')
         self.meeting_info.setLineBreakMode_(A.NSLineBreakByTruncatingTail)
 
@@ -264,7 +269,8 @@ class SpeechPanel:
         self.info.setTextColor_(color(RED if failed or permission in ('未授权', '受限') else MUTED))
         audio = override if test and override else cfg.audio
         local = audio.monitor_device or '未选择耳机'
-        virtual = audio.output_device or '未选择虚拟麦'
+        virtual = ('我的发言 · 发送到会议' if audio.output_device == 'MixDesk X WebRTC'
+                   else audio.output_device or '请设置发言设备')
         out = local + ' · 本地' if test or audio.output_mode == 'local' else virtual
         if not test and audio.output_mode == 'both':
             out += ' + ' + local
@@ -272,6 +278,8 @@ class SpeechPanel:
             view.setFrameOrigin_((view.frame().origin.x, 371 if info else 359))
             view.setTitle_(' ' + text + '   ›')
             view.setToolTip_(text)
+        if not test and audio.output_mode != 'local' and audio.output_device:
+            self.device_buttons[1].setToolTip_(f'会议软件的麦克风选 {audio.output_device} · 点击查看设置')
         for v in (self.provider, self.settings, *self.device_buttons):
             v.setEnabled_(idle)
         label = ('开始翻译' if ready else '配置翻译服务') if idle else (
@@ -297,7 +305,7 @@ class SpeechPanel:
         active = mode != 'idle'
         visible = owner.captions.panel.isVisible()
         source, target = owner.meeting_feed.latest if mode in ('running', 'stopping') else ('', '')
-        self.meeting_wave.update_levels(meeting.level if mode in ('running', 'test') else 0)
+        self.meeting_wave.update_levels(meeting.level if mode in ('running', 'test', 'monitor') else 0)
         seconds = int(meeting.seconds) if active else 0
         clock = f'{seconds // 60:02d}:{seconds % 60:02d}'
         if self.meeting_clock.stringValue() != clock:
@@ -311,6 +319,7 @@ class SpeechPanel:
         self._previous_meeting = key
         state, action = {
             'idle': ('待机', '开始字幕'),
+            'monitor': ('本地收听', '开始字幕'),
             'test': ('测试中', '停止测试'), 'starting': ('启动中', '取消启动'),
             'running': ('运行中', '停止字幕'), 'stopping': ('停止中', '正在停止…'),
         }[mode]
@@ -320,13 +329,13 @@ class SpeechPanel:
         self.meeting_status.setStringValue_('●  ' + ('失败' if failed else state))
         is_line = getattr(options, 'source_kind', 'app') == 'device'
         app = (options.input_device if is_line else (options.app_name or options.bundle_id)) or '选择会议应用'
-        self.meeting_app.setTitle_(app + '  ›')
+        self.meeting_app.setTitle_(('对方的声音' if is_line else app) + '  ›')
         self.meeting_app.setToolTip_(
             f'字幕输入：{options.input_device}（会议软件扬声器选它）' if is_line else (options.bundle_id or app))
         provider = '阿里云千问' if options.provider == 'qwen' else '豆包同传'
         direction = ('中英互译' if options.source == options.target == 'zhen' else
                      ' → '.join(LANGS.get(k, k) for k in (options.source, options.target)))
-        self.meeting_direction.setStringValue_(f'{provider}  ·  {direction}')
+        self.meeting_direction.setStringValue_('本地播放 · 不上传' if mode == 'monitor' else f'{provider}  ·  {direction}')
         self.meeting_direction.setToolTip_(self.meeting_direction.stringValue())
 
         hint = meeting.message if meeting.message not in ('待机', '已停止') else ''
@@ -344,16 +353,24 @@ class SpeechPanel:
         self.meeting_target.setFont_(A.NSFont.boldSystemFontOfSize_(19 if target else 15))
         self.meeting_target.setStringValue_(self._fit_caption(self.meeting_target, preview))
         self.meeting_target.setToolTip_(preview)
-        self.meeting_primary.setBorderColor_(color(RED if active else BLUE))
-        self.meeting_toggle.setContentTintColor_(color(RED if active else BLUE))
-        self.meeting_toggle.setEnabled_(mode != 'stopping')
-        for btn, title, symbol in ((self.meeting_toggle, action, 'stop.fill' if active else 'play.fill'),
+        listening = mode == 'monitor'
+        stopping = active and not listening
+        self.meeting_primary.setBorderColor_(color(RED if stopping else BLUE))
+        self.meeting_toggle.setContentTintColor_(color(RED if stopping else BLUE))
+        self.meeting_toggle.setEnabled_(not listening and mode != 'stopping')
+        self.listen.setEnabled_(is_line and (not active or listening))
+        self.listen.setContentTintColor_(color(RED if listening else INK))
+        for btn, title, symbol in ((self.meeting_toggle, action, 'stop.fill' if stopping else 'play.fill'),
+                                   (self.listen, '停止收听' if listening else '只听原声', 'stop.fill' if listening else 'headphones'),
                                    (self.captions, '隐藏浮窗' if visible else '显示浮窗', 'eye.slash' if visible else 'eye')):
             if btn.title().strip() != title:
                 btn.setTitle_('  ' + title)
                 btn.setImage_(A.NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, None))
-        info = ('隐藏浮窗不会停止翻译和计费' if mode in ('running', 'starting', 'stopping') else
-                '仅测试会议音频，不翻译、不计费' if mode == 'test' else '会议字幕与发言翻译独立启动、分别计费')
+        info = ('仅本地收听，不计费。要看字幕，请先停止收听。' if listening else
+                '正在停止音频…' if mode == 'stopping' else
+                '隐藏浮窗不会停止翻译和计费' if mode in ('running', 'starting') else
+                '仅测试会议音频，不翻译、不计费' if mode == 'test' else
+                '只听原声免费 · 开启字幕会上传会议音频并计费' if is_line else '指定应用模式请在会议软件直接选择耳机')
         note = meeting.error if failed else (getattr(meeting, 'monitor_error', '') or info)
         self.meeting_info.setStringValue_(note)
         self.meeting_info.setToolTip_(note)

@@ -109,7 +109,7 @@ class MacMeetingPreferences(A.NSObject):
         self.source_hint = p._label('', 62, 286, 386, 11, MUTED)
         self.bars = [p._box(459+i*11, 313, 5, 14, 0xDFE5EF, None, 2.5) for i in range(12)]
         self.test = p._button('检测音频', 'testAudio:', 615, 303, 108, target=self)
-        self.monitor_label = p._label('原声监听', 0, 241, 82, bold=True)
+        self.monitor_label = p._label('我听会', 0, 241, 82, bold=True)
         self.monitor = self._bind(p._popup(86, 235, 222), 'monitorChanged:')
         self.monitor.setAccessibilityLabel_('会议原声监听设备')
         self.monitor.setToolTip_('把会议输入设备收到的原声实时播放到耳机，让你不用改 macOS 多输出设备。')
@@ -213,18 +213,17 @@ class MacMeetingPreferences(A.NSObject):
         self.line_names = set(names)
         items = []
         for name in names:
-            alias = ('声亦会议输入' if name == 'MixDesk X System' else
-                     '声亦发言通道' if name == 'MixDesk X WebRTC' else '虚拟音频线')
-            items.append((f'{name}（{alias}）', name))
+            alias = ('对方的声音' if name == 'MixDesk X System' else
+                     '我的发言' if name == 'MixDesk X WebRTC' else '其他设备')
+            items.append((f'{alias} · {name}', name))
         self.shell._replace_items(self.device, items or [('未检测到虚拟音频设备，请先安装驱动', '')], selected)
 
     @objc.python_method
     def _monitors_list(self, selected):
-        from doppelvoice.audio.routing import preferred_monitor
+        from doppelvoice.audio.mac_monitor import monitor_choices
         getter = getattr(self.owner, 'monitor_outputs', None)
         names = list(getter()) if getter else []
-        items = [('不监听原声（仅字幕）', 'off')] + [(name, name) for name in names]
-        chosen = selected if selected and selected != 'off' else (preferred_monitor(names) or 'off')
+        items, chosen = monitor_choices(names, selected, meeting=True)
         self.shell._replace_items(self.monitor, items, chosen)
 
     @objc.python_method
@@ -246,10 +245,20 @@ class MacMeetingPreferences(A.NSObject):
         self.shell._replace_items(self.app, items, selected)
         self.appChanged_(None)
 
-    def reloadApps_(self, sender):
-        selected = self.shell._value(self.app)
+    @objc.python_method
+    def refresh_routes(self):
         self._devices_list(self.shell._value(self.device))
         self._monitors_list(self.shell._value(self.monitor))
+        self._controls_state = None
+        self.refresh()
+
+    def reloadApps_(self, sender):
+        selected = self.shell._value(self.app)
+        try:
+            if not self.owner.rescan_audio():
+                self.shell.probe_result('正在使用音频，结束发言或字幕后将自动刷新。', False)
+        except Exception:
+            self.shell.probe_result('刷新音频设备失败，请检查系统音频设置。', False)
         self._apps(selected, self.names.get(selected, ''))
         self.refresh()
 
@@ -400,8 +409,10 @@ class MacMeetingPreferences(A.NSObject):
         self.secret.setPlaceholderString_('DashScope API Key' if qwen else '语音 API Key')
         self.preview.setEnabled_(idle)
         self.test.setEnabled_(testing or (idle and available))
-        self.test.setTitle_('停止检测' if testing else '检测音频')
-        if not idle and not testing:
+        self.test.setTitle_('停止检测' if testing else '检测 5 秒')
+        if mode == 'monitor':
+            message = error or monitor_error or '正在本地收听，请回主窗口停止收听后修改设备'
+        elif not idle and not testing:
             message = error or '字幕使用中，可修改浮窗样式'
         else:
             message = error or monitor_error or session.message or ''

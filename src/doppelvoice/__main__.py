@@ -65,6 +65,11 @@ def _last_resort_handle(exc_type, exc_value, exc_tb) -> None:
 
 
 if __name__ == "__main__":
+    if getattr(sys, 'frozen', False) and sys.argv[1:] == ['--smoke-test']:
+        # No modal crash dialog on the unattended Windows build runner.
+        from doppelvoice.gui.app import main as gui_main
+        sys.exit(gui_main(smoke_test=True))
+
     sys.excepthook = _last_resort_handle
 
     # Windows 控制台默认 GBK，Python 3.7+ 下 stdout/stderr 默认走 UTF-8 编码会导致

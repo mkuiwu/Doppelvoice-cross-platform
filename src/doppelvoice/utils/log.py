@@ -90,7 +90,9 @@ def setup_logging(log_dir: Path, level: str = "INFO") -> None:
         rotation="50 MB",
         retention="7 days",
         encoding="utf-8",
-        enqueue=True,
+        # Loguru's queue starts a multiprocessing resource tracker on macOS.
+        # A frozen desktop app must never spawn another copy just to log.
+        enqueue=sys.platform != 'darwin',
     )
 
 

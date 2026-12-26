@@ -58,6 +58,7 @@ def test_verify_package_rejects_tampering_before_apple_check(tmp_path, monkeypat
 
 
 def test_apple_signature_check_requires_team_id_and_notarization(monkeypatch, tmp_path):
+    monkeypatch.setattr(drv, 'sys', SimpleNamespace(platform='darwin'))
     pkg = tmp_path / drv.INSTALL_NAME
     pkg.write_bytes(b'archive')
     monkeypatch.setattr(drv, 'sha256_file', lambda p: drv.INSTALL_SHA256)

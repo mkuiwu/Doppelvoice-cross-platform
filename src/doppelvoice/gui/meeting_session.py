@@ -275,12 +275,24 @@ class MeetingSession:
             input_device=self._bundle_id,
         ))
 
-    async def _worker(self, bundle_id: str, cfg: AppConfig | None) -> None:
+    def _monitor_level(self, rms: float, duration: float) -> None:
+        with self._lock:
+            if self.mode == 'monitor':
+                self.level = min(1.0, math.sqrt(rms))
+                self.seconds += duration
+                self.message = '正在收听会议原声 · 仅本机，不上传、不计费'
+
+    async def _worker(self, bundle_id: str, cfg: AppConfig | None, monitor: bool = False) -> None:
         stopped = asyncio.Event()
         self._worker_stopped = stopped
         if self._stop_thread.is_set():
             stopped.set()
         try:
+            if monitor:
+                from doppelvoice.audio.line_capture import run_monitor
+                await asyncio.to_thread(run_monitor, bundle_id, self._monitor_device,
+                                        self._stop_thread, self._monitor_level)
+                return
             if cfg is None:
                 await self._run_local(stopped)
             else:
@@ -295,8 +307,8 @@ class MeetingSession:
         except Exception as exc:
             safe = safe_error_message(exc)
             with self._lock:
-                self.error = safe or "会议字幕会话失败"
-                self.message = "会议字幕已停止 · " + self.error
+                self.error = safe or ('原声监听失败' if monitor else '会议字幕会话失败')
+                self.message = ('原声监听已停止 · ' if monitor else '会议字幕已停止 · ') + self.error
             if cfg is not None:
                 self._record("error", safe)
         finally:
@@ -317,8 +329,24 @@ class MeetingSession:
 
     def start(self, bundle_id: str, cfg: AppConfig | None, *, source_kind: str = 'app',
               monitor_device: str = '') -> None:
+        self._start(bundle_id, cfg, source_kind, monitor_device, False)
+
+    def start_monitor(self, input_name: str, monitor_device: str) -> None:
+        """Start a continuous local line-to-headphones route, never a translation session."""
+        from doppelvoice.audio.mac_monitor import FOLLOW
+        from doppelvoice.audio.routing import is_local_output, is_virtual_device
+        if not input_name or not is_virtual_device(input_name):
+            raise ValueError('请选择会议虚拟音频输入。')
+        if not monitor_device or monitor_device in ('off', FOLLOW) or not is_local_output(monitor_device):
+            raise ValueError('请先选择已连接的实体耳机。')
+        self._start(input_name, None, 'device', monitor_device, True)
+
+    def _start(self, bundle_id: str, cfg: AppConfig | None, source_kind: str,
+               monitor_device: str, monitor: bool) -> None:
         with self._lock:
             if self._closed or self.mode != "idle":
+                if monitor:
+                    raise ValueError('请先停止当前监听、音频检测或字幕。')
                 return
             self._bundle_id = bundle_id
             self._source_kind = source_kind
@@ -335,7 +363,7 @@ class MeetingSession:
             self._events = queue.Queue(maxsize=_QUEUE_SIZE)
             self._audio = queue.Queue(maxsize=_QUEUE_SIZE)
             self._stop_thread.clear()
-            self._accept_audio = True
+            self._accept_audio = not monitor
             self._recorded = False
             self._generation += 1
             self._has_text = False
@@ -348,19 +376,23 @@ class MeetingSession:
             self.monitor_error = ""
             self._peak = 0.0
             self._test_summary = ""
-            self.message = "正在启动会议字幕…" if cfg is not None else "正在启动本地电平检测…"
-            self.mode = "starting" if cfg is not None else "test"
+            if monitor:
+                self.message = '正在连接会议原声 · 仅本机'
+                self.mode = 'monitor'
+            else:
+                self.message = "正在启动会议字幕…" if cfg is not None else "正在启动本地电平检测…"
+                self.mode = "starting" if cfg is not None else "test"
             self._ensure_loop()
-            self._future = asyncio.run_coroutine_threadsafe(self._worker(bundle_id, self._cfg), self._loop)
+            self._future = asyncio.run_coroutine_threadsafe(self._worker(bundle_id, self._cfg, monitor), self._loop)
 
     def stop(self) -> None:
         with self._lock:
-            if self.mode == "idle":
+            if self.mode in ('idle', 'stopping'):
                 return
             self._accept_audio = False
             self._stop_thread.set()
+            self.message = '正在停止原声监听…' if self.mode == 'monitor' else '正在停止会议字幕…'
             self.mode = "stopping"
-            self.message = "正在停止会议字幕…"
             stopped = getattr(self, "_worker_stopped", None)
         if stopped is not None:
             self._loop.call_soon_threadsafe(stopped.set)

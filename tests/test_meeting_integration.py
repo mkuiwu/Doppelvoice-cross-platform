@@ -99,6 +99,64 @@ def panel(monkeypatch, tmp_path):
         p.window.close()
 
 
+def test_recommendation_cancel_save_and_listen(panel, monkeypatch):
+    from types import SimpleNamespace as Device
+    from doppelvoice import mac
+    from doppelvoice.gui import mac_preferences as prefs
+    from doppelvoice.audio.mac_monitor import FOLLOW
+    from doppelvoice.audio.adelvo_drivers import SPEECH_OUTPUT, MEETING_INPUT
+    microphones = ['Built-in Mic', MEETING_INPUT, SPEECH_OUTPUT]
+    outputs = ['Headphones', MEETING_INPUT, SPEECH_OUTPUT]
+    monkeypatch.setattr(prefs, 'list_unique_devices', lambda kind: [Device(name=n) for n in
+                        (microphones if kind == 'input' else outputs)])
+    monkeypatch.setattr(prefs, 'built_in_input', lambda _: 'Built-in Mic')
+    panel.meeting_options = replace(panel.meeting_options, source_kind='app', app_name='Demo', bundle_id='org.demo')
+    p = prefs.MacPreferences.alloc().init()
+    p.build(panel)
+    try:
+        p.load_draft('audio')
+        point = p.recommend.convertPoint_toView_((70, 16), p.canvas.superview())
+        assert p.canvas.hitTest_(point) is p.recommend
+        assert not mac.A.NSIntersectsRect(p.recommend.convertRect_toView_(p.recommend.bounds(), p.canvas),
+                                          p.save_button.frame())
+        p.recommend.performClick_(None)
+        assert p.speech_line.stringValue() == SPEECH_OUTPUT and p.listen_line.stringValue() == MEETING_INPUT
+        assert p._audio_draft().input_device == 'Built-in Mic' and p._audio_draft().monitor_device == FOLLOW
+        p.cancel_(None)
+        assert panel.meeting_options.source_kind == 'app'
+        mac.write_env.assert_not_called()
+        p.load_draft('audio')
+        p.recommend.performClick_(None)
+        p.trims['qwen'].selectItemAtIndex_(9)
+        panel.meeting.mode = 'running'
+        p.save_(None)
+        assert '停止' in p._status_label.stringValue()
+        mac.write_env.assert_not_called()
+        panel.meeting.mode = 'idle'
+        p.save_(None)
+        assert panel.cfg.audio.output_device == SPEECH_OUTPUT
+        assert panel.cfg.audio.output_mode == 'meeting'
+        assert panel.cfg.audio.qwen_trim_db == 3 and os.environ['QWEN_TRIM_DB'] == '3'
+        assert panel.meeting_options.source_kind == 'device'
+        assert panel.captions.defaults['meeting']['input_device'] == MEETING_INPUT
+        assert panel.captions.defaults['meeting']['monitor_device'] == FOLLOW
+        panel.meeting.start.assert_not_called()
+        panel._assert_no_loop = Mock()
+        panel.meeting.start_monitor = Mock()
+        monkeypatch.setattr(mac, 'resolve_monitor', lambda name: 'Headphones' if name == FOLLOW else None)
+        panel.listenToggle_(None)
+        panel.meeting.start_monitor.assert_called_once_with(MEETING_INPUT, 'Headphones')
+        panel.meeting.mode = 'monitor'
+        panel.render()
+        assert panel.home.listen.title().strip() == '停止收听'
+        assert not panel.home.meeting_toggle.isEnabled() and '不计费' in panel.home.meeting_info.stringValue()
+        panel.listenToggle_(None)
+        panel.meeting.stop.assert_called_once()
+        panel.meeting.start.assert_not_called()
+    finally:
+        p.window.close()
+
+
 def test_speech_and_meeting_overlap_and_tail(panel):
     p = panel
     style = dict(bilingual=True, size=28, source_size=18, opacity=.7, delay=10, time_mode='clock')
