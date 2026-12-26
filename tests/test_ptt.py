@@ -47,6 +47,23 @@ def rig(monkeypatch):
                            output_stream=output_stream)
 
 
+def play_tail(rig, output):
+    # The Windows event loop may fire a 10 ms timer before drain() starts.
+    # Model the recurring hardware callback, not a one-shot timer. Keep the
+    # first non-silent block so the sample and duration assertions remain exact.
+    loop = asyncio.get_running_loop()
+    callback = rig.open_output.call_args.kwargs['callback']
+
+    def pull():
+        if rig.output_stream.close.called:
+            return
+        callback(output, 480, None, None)
+        if not any(output):
+            loop.call_later(.02, pull)
+
+    loop.call_soon(pull)
+
+
 def test_release_during_connection_keeps_first_and_last_frame_and_plays_tail(rig, monkeypatch):
     stats = AudioStats()
     rig.cfg.audio = replace(rig.cfg.audio, stats=stats)
@@ -74,8 +91,7 @@ def test_release_during_connection_keeps_first_and_last_frame_and_plays_tail(rig
         rig.observe(ev)
         if ev.kind == "session_finished":
             # 短于 jitter 阈值的 10ms 尾音也必须送入双声道后再返回。
-            callback = rig.open_output.call_args.kwargs["callback"]
-            asyncio.get_running_loop().call_later(0.01, callback, output, 480, None, None)
+            play_tail(rig, output)
 
     rig.client.connect.side_effect = connect
     rig.client.iter_events = responses
@@ -109,8 +125,7 @@ def test_qwen_ptt_skips_doubao_pool_and_plays_24k_pcm(rig):
     async def responses():
         await finished.wait()
         yield TranslationEvent('audio', audio=b'\x40\x10' * 240)
-        callback = rig.open_output.call_args.kwargs['callback']
-        asyncio.get_running_loop().call_later(.01, callback, output, 480, None, None)
+        play_tail(rig, output)
         yield TranslationEvent('session_finished')
 
     rig.client.iter_events = responses
